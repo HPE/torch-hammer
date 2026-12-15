@@ -761,6 +761,7 @@ def compute_benchmark_stats(results):
 # Unit auto-scaling: GFLOP/s -> TFLOP/s, GB/s -> TB/s when values are large
 _UNIT_UPSCALE = {
     "GFLOP/s": ("TFLOP/s", 1000.0),
+    "GOP/s":   ("TOP/s",   1000.0),   # INT8 GEMM
     "GB/s":    ("TB/s",    1000.0),
     "MLUP/s":  ("GLUP/s",  1000.0),
     "Mops/s":  ("Gops/s",  1000.0),

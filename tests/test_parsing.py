@@ -991,3 +991,160 @@ class TestMeltArgValidation:
 
     def test_no_melt_is_a_no_op(self, th, parser):
         self._validate(th, parser, ["--batched-gemm", "--melt-min-duration", "5", "--melt-max-duration", "2"])
+
+
+class TestLowPrecisionGemmParsing:
+    """--precision-gemm low-precision formats, --gemm-scaling, and their YAML equivalents."""
+
+    LOW_PRECISION = ["float8_e4m3fn", "float8_e5m2", "mxfp8", "mxfp4", "nvfp4", "int8"]
+    OTHER_PRECISION_FLAGS = ["--precision-convolution", "--precision-fft", "--precision-einsum",
+                             "--precision-memory", "--precision-heat", "--precision-schrodinger",
+                             "--precision-atomic", "--precision-sparse", "--precision-melt"]
+
+    class _ErrorParser:
+        def error(self, message):
+            raise ValueError(message)
+
+    def _validate(self, th, parser, argv):
+        args = parser.parse_args(argv)
+        th._validate_gemm_args(self._ErrorParser(), args)
+        return args
+
+    @pytest.mark.parametrize("precision", LOW_PRECISION)
+    def test_gemm_accepts_low_precision(self, parser, precision):
+        assert parser.parse_args(["--precision-gemm", precision]).precision_gemm == precision
+
+    @pytest.mark.parametrize("flag", OTHER_PRECISION_FLAGS)
+    @pytest.mark.parametrize("precision", LOW_PRECISION)
+    def test_other_benchmarks_reject_low_precision(self, parser, flag, precision):
+        with pytest.raises(SystemExit):
+            parser.parse_args([flag, precision])
+
+    def test_gemm_scaling_defaults_to_tensorwise(self, default_args):
+        assert default_args.gemm_scaling == "TensorWise"
+
+    @pytest.mark.parametrize("scaling", ["TensorWise", "RowWise", "BlockWise1x128", "BlockWise128x128"])
+    def test_gemm_scaling_choices(self, parser, scaling):
+        assert parser.parse_args(["--gemm-scaling", scaling]).gemm_scaling == scaling
+
+    def test_gemm_scaling_rejects_block_formats_own_scaling(self, parser):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--gemm-scaling", "BlockWise1x32"])
+
+    @pytest.mark.parametrize("precision", ["float8_e4m3fn", "float8_e5m2"])
+    def test_fp8_with_rowwise_is_valid(self, th, parser, precision):
+        self._validate(th, parser, ["--precision-gemm", precision, "--gemm-scaling", "RowWise"])
+
+    @pytest.mark.parametrize("precision", ["mxfp8", "mxfp4", "nvfp4", "int8", "float32"])
+    def test_non_default_scaling_without_fp8_is_rejected(self, th, parser, precision):
+        with pytest.raises(ValueError, match="RowWise"):
+            self._validate(th, parser, ["--precision-gemm", precision, "--gemm-scaling", "RowWise"])
+
+    @pytest.mark.parametrize("precision", LOW_PRECISION)
+    def test_tf32_conflicts_with_low_precision(self, th, parser, precision):
+        with pytest.raises(ValueError, match="TF32"):
+            self._validate(th, parser, ["--precision-gemm", precision, "--batched-gemm-TF32-mode"])
+
+    def test_tf32_with_float32_is_unchanged(self, th, parser):
+        args = self._validate(th, parser, ["--precision-gemm", "float32", "--batched-gemm-TF32-mode"])
+        assert args.batched_gemm_TF32_mode is True
+
+    def test_misaligned_shape_is_rejected_up_front(self, th, parser):
+        with pytest.raises(ValueError, match="K"):
+            self._validate(th, parser, ["--precision-gemm", "nvfp4", "--k", "520"])
+
+    def test_stress_test_defers_shape_to_stress_sizing(self, th, parser):
+        self._validate(th, parser, ["--precision-gemm", "nvfp4", "--k", "520", "--stress-test"])
+
+    def test_existing_precisions_ignore_shape_rules(self, th, parser):
+        self._validate(th, parser, ["--precision-gemm", "float64", "--k", "7"])
+
+    def test_gemm_seed_defaults_to_1939(self, default_args):
+        assert default_args.gemm_seed == 1939
+
+    def test_gemm_seed_accepts_full_range(self, th, parser):
+        assert self._validate(th, parser, ["--gemm-seed", str(2**64 - 1)]).gemm_seed == 2**64 - 1
+
+    @pytest.mark.parametrize("seed", ["-1", str(2**64)])
+    def test_gemm_seed_out_of_range_is_rejected(self, th, parser, seed):
+        with pytest.raises(ValueError, match="seed"):
+            self._validate(th, parser, ["--gemm-seed", seed])
+
+
+class TestLowPrecisionGemmConfig:
+    """YAML batched_gemm entries go through the same validation as the CLI."""
+
+    def _apply(self, th, parser, config, argv=()):
+        import sys
+        orig = sys.argv
+        sys.argv = ["torch-hammer.py", *argv]
+        try:
+            args = parser.parse_args(list(argv))
+            return th.apply_config_to_args(args, config)
+        finally:
+            sys.argv = orig
+
+    def _gemm(self, **entry):
+        return {"benchmarks": [{"name": "batched_gemm", **entry}]}
+
+    def test_valid_low_precision_entries_load(self, th, parser):
+        config = {"benchmarks": [
+            {"name": "batched_gemm", "precision": "float8_e5m2", "scaling": "RowWise"},
+            {"name": "batched_gemm", "precision_gemm": "nvfp4"},
+            {"name": "batched_gemm", "precision": "int8", "m": 256},
+        ]}
+        assert len(self._apply(th, parser, config).benchmark_list) == 3
+
+    @pytest.mark.parametrize("entry,needle", [
+        ({"precision": "fp8"}, "fp8"),
+        ({"precision": "mxfp8", "scaling": "RowWise"}, "RowWise"),
+        ({"precision": "float8_e4m3fn", "gemm_scaling": "BlockWise1x64"}, "BlockWise1x64"),
+        ({"precision": "float8_e4m3fn", "tf32_mode": True}, "TF32"),
+        ({"precision": "mxfp4", "k": 48}, "K"),
+        ({"precision": "int8", "seed": "abc"}, "seed"),
+        ({"precision": "int8", "gemm_seed": -5}, "seed"),
+    ])
+    def test_invalid_entry_is_a_config_error(self, th, parser, capsys, entry, needle):
+        with pytest.raises(SystemExit) as exc:
+            self._apply(th, parser, self._gemm(**entry))
+        assert exc.value.code == 1
+        out = capsys.readouterr().out
+        assert "Error: Config benchmark #1 (batched_gemm)" in out and needle in out
+
+    def test_entry_shape_falls_back_to_cli_dimensions(self, th, parser, capsys):
+        with pytest.raises(SystemExit):
+            self._apply(th, parser, self._gemm(precision="nvfp4"), argv=["--k", "520"])
+
+    def test_disabled_entries_are_not_validated(self, th, parser):
+        args = self._apply(th, parser, self._gemm(precision="fp8", enabled=False))
+        assert args.benchmark_list is None
+
+    def test_apply_gemm_config_maps_scaling(self, th, parser):
+        args = parser.parse_args([])
+        th._apply_gemm_config(args, {"name": "batched_gemm", "precision": "float8_e4m3fn", "scaling": "RowWise"})
+        assert (args.precision_gemm, args.gemm_scaling) == ("float8_e4m3fn", "RowWise")
+
+    def test_entry_seed_overrides_cli_seed(self, th, parser):
+        args = parser.parse_args(["--gemm-seed", "5"])
+        th._apply_gemm_config(args, {"name": "batched_gemm", "precision": "int8", "seed": 42})
+        assert args.gemm_seed == 42
+
+    def test_entry_seed_falls_back_to_cli_seed(self, th, parser):
+        args = parser.parse_args(["--gemm-seed", "5"])
+        th._apply_gemm_config(args, {"name": "batched_gemm", "precision": "int8"})
+        assert args.gemm_seed == 5
+
+    def test_apply_gemm_config_defaults(self, th, parser):
+        args = parser.parse_args(["--gemm-scaling", "RowWise", "--batched-gemm-TF32-mode", "--m", "1024"])
+        th._apply_gemm_config(args, {"name": "batched_gemm"})
+        assert args.precision_gemm == "float32"
+        assert args.gemm_scaling == "TensorWise"
+        assert args.batched_gemm_TF32_mode is False
+        assert args.m == 1024
+
+    def test_low_precision_example_config_loads(self, th, parser):
+        import os
+        path = os.path.join(os.path.dirname(__file__), '..', 'config-examples', 'low-precision-gemm.yaml')
+        args = self._apply(th, parser, th.load_config(path))
+        precisions = {th.gemm_dtype_label(b['precision'], b.get('scaling', 'TensorWise')) for b in args.benchmark_list}
+        assert {"float8_e4m3fn/RowWise", "float8_e5m2/RowWise", "mxfp8", "mxfp4", "nvfp4", "int8"} <= precisions

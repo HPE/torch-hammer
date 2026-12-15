@@ -9,6 +9,9 @@
 #     fp32_tflops: <float>   # FP32 peak TFLOPS
 #     fp64_tflops: <float>   # FP64 peak TFLOPS
 #     tf32_tflops: <float>   # TF32 peak TFLOPS (optional)
+#     fp8_tflops: <float>    # FP8 peak TFLOPS, dense (optional): float8_e4m3fn, float8_e5m2, mxfp8 GEMMs
+#     fp4_tflops: <float>    # FP4 peak TFLOPS, dense (optional): mxfp4, nvfp4 GEMMs
+#     int8_tops: <float>     # INT8 peak TOPS, dense (optional): int8 GEMM
 #     memory_bandwidth_gbps: <float>  # Memory BW in GB/s
 #     tdp_watts: <int>       # TDP in Watts
 
@@ -24,6 +27,18 @@ Example GPU 2:
   tf32_tflops: 200.0
   memory_bandwidth_gbps: 3000.0
   tdp_watts: 500
+
+# PLACEHOLDER numbers, not a real GPU: replace them with the dense (non-sparse)
+# peaks from your vendor's datasheet.
+Example GPU 3:
+  fp32_tflops: 100.0
+  fp64_tflops: 50.0
+  tf32_tflops: 400.0
+  fp8_tflops: 1600.0       # float8_e4m3fn, float8_e5m2, mxfp8
+  fp4_tflops: 3200.0       # mxfp4, nvfp4
+  int8_tops: 1600.0        # int8
+  memory_bandwidth_gbps: 4000.0
+  tdp_watts: 700
 
 # To find your GPU's model name, run:
 #   ./torch-hammer.py --batched-gemm --verbose 2>&1 | grep "model"

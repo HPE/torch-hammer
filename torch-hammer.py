@@ -19,8 +19,12 @@
 from __future__ import annotations
 
 import argparse
+import collections
+import contextlib
+import ctypes
 import functools
 import glob
+import hashlib
 import json
 import logging
 import os
@@ -123,7 +127,7 @@ if "OMP_NUM_THREADS" not in os.environ:
     os.environ["OMP_PLACES"] = "cores"
 
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 import multiprocessing
 import threading
 
@@ -300,6 +304,17 @@ def load_hardware_baselines(filepath: str) -> Dict[str, Any]:
         return {}
 
 
+def _low_precision_format_of(dtype_label: str) -> Optional[LowPrecisionFormat]:
+    """Look up the low-precision format named in a dtype label such as "float8_e5m2/RowWise"; None for other dtypes."""
+    return LOW_PRECISION_GEMM_FORMATS.get(dtype_label.replace('torch.', '').split('/')[0])
+
+
+def _baseline_dtype_key(bench_config: dict, dtype: str) -> str:
+    """Pick the baseline key for a dtype: the full label (e.g. "float8_e4m3fn/RowWise") if the baseline
+    lists it, otherwise the format name before the slash."""
+    return dtype if dtype in bench_config else dtype.split('/')[0]
+
+
 def validate_performance(model_name: str, benchmark: str, dtype: str, measured_value: float, 
                         unit: str = "gflops", tf32_mode: bool = False, 
                         logger = None,
@@ -363,7 +378,7 @@ def validate_performance(model_name: str, benchmark: str, dtype: str, measured_v
         bench_config = benchmarks_section[benchmark_normalized]
         
         # Handle TF32 mode (special case - uses float32 tensor but different target)
-        dtype_lookup = 'tf32' if tf32_mode else dtype_normalized
+        dtype_lookup = 'tf32' if tf32_mode else _baseline_dtype_key(bench_config, dtype_normalized)
         
         if dtype_lookup in bench_config:
             dtype_config = bench_config[dtype_lookup]
@@ -378,6 +393,8 @@ def validate_performance(model_name: str, benchmark: str, dtype: str, measured_v
                 target = dtype_config.get('target_mlups')
             elif unit.lower() in ['img/s', 'images/s']:
                 target = dtype_config.get('target_imgps')
+            elif unit.lower() in ['gop/s', 'gops']:
+                target = dtype_config.get('target_gops')
             
             if target:
                 result['expected'] = target
@@ -409,7 +426,13 @@ def validate_performance(model_name: str, benchmark: str, dtype: str, measured_v
     
     # COMPUTE-BOUND TESTS: Validate against TFLOPS
     if benchmark_upper in ['BATCHED GEMM', 'GEMM', 'CONVOLUTION', 'EINSUM ATTENTION', '3D FFT']:
-        if tf32_mode and 'tf32_tflops' in baseline:
+        peak_unit = 'TFLOPS'
+        low_precision = _low_precision_format_of(dtype)
+        if low_precision is not None:
+            expected_tflops = baseline.get(low_precision.baseline_key, None)
+            dtype_key = low_precision.baseline_key.split('_')[0].upper()
+            peak_unit = 'TOPS' if low_precision.unit == 'GOP/s' else 'TFLOPS'
+        elif tf32_mode and 'tf32_tflops' in baseline:
             expected_tflops = baseline['tf32_tflops']
             dtype_key = 'TF32'
         elif dtype in ['float32', 'torch.float32']:
@@ -448,9 +471,10 @@ def validate_performance(model_name: str, benchmark: str, dtype: str, measured_v
             # Warn if efficiency is below threshold
             if efficiency < threshold:
                 result['valid'] = False
-                result['warning'] = f"[WARN] Low efficiency: {efficiency:.1f}% of peak {dtype_key} ({expected_tflops:.1f} TFLOPS)"
+                result['warning'] = f"[WARN] Low efficiency: {efficiency:.1f}% of peak {dtype_key} ({expected_tflops:.1f} {peak_unit})"
                 if logger:
-                    logger.warning(f"Performance below expected: {measured_tflops:.1f} TFLOPS vs {expected_tflops:.1f} TFLOPS peak ({efficiency:.1f}%)")
+                    logger.warning(f"Performance below expected: {measured_tflops:.1f} {peak_unit} vs "
+                                   f"{expected_tflops:.1f} {peak_unit} peak ({efficiency:.1f}%)")
             elif efficiency > 95.0:
                 if logger:
                     logger.info(f"Excellent performance: {efficiency:.1f}% of peak {dtype_key}")
@@ -748,6 +772,32 @@ class NVMLTelemetry(TelemetryBase):
 
 
 # ── AMD ROCm (rocm-smi) ───────────────────────────────────────────────
+# Newer AMD GPUs report "N/A" for throttle_status. Instead, gpu_metrics keeps a running total of
+# the time the GPU spent held back by each limit: the power cap (ppt), chip temperature, memory
+# temperature, voltage regulator temperature, and the PROCHOT overheat signal.
+_AMD_RESIDENCY_FIELDS = {'ppt': 'ppt_residency_acc', 'socket_thm': 'socket_thm_residency_acc',
+                         'hbm_thm': 'hbm_thm_residency_acc', 'vr_thm': 'vr_thm_residency_acc',
+                         'prochot': 'prochot_residency_acc'}
+# The limits that count as thermal throttling. The power cap is left out on purpose.
+_AMD_THERMAL_RESIDENCY = ('socket_thm', 'hbm_thm', 'vr_thm', 'prochot')
+
+
+def _amd_power_limit_w(amdsmi, handle, index: int) -> Optional[float]:
+    """Read the GPU's power cap in watts, or None if amdsmi cannot report it.
+
+    amdsmi normally reports the cap in microwatts. A value above 100,000 cannot be watts, so it
+    is converted from microwatts; a smaller value is taken to be watts already.
+    """
+    try:
+        cap = amdsmi.amdsmi_get_power_cap_info(handle).get('power_cap')
+    except Exception as e:
+        logging.debug(f"AMD GPU {index} power cap query failed: {e}")
+        return None
+    if not isinstance(cap, (int, float)) or isinstance(cap, bool) or cap <= 0:
+        return None
+    return cap / 1e6 if cap > 100_000 else float(cap)
+
+
 class RocmTelemetry(TelemetryBase):
     GPU_FIELDS = [
         "vendor", "model", "device_id", "serial", "sm_util", "mem_util",
@@ -771,22 +821,28 @@ class RocmTelemetry(TelemetryBase):
         self.handles = amdsmi.amdsmi_get_processor_handles()
         self.handle = self.handles[index]
         board_info = amdsmi.amdsmi_get_gpu_board_info(self.handle)
+
+        # amdsmi reports a missing field as an empty string or "N/A"; treat both as unknown.
+        def known(val):
+            return val if isinstance(val, str) and val.strip() and val.strip() != "N/A" else None
+
         # Try asic_info if board_info is empty
         try:
             asic_info = amdsmi.amdsmi_get_gpu_asic_info(self.handle)
-            self._model = (board_info.get("product_name") or
-                           board_info.get("model_number") or
-                           asic_info.get("market_name") or
-                           asic_info.get("asic_serial"))
         except Exception:
             asic_info = {}
-            self._model = (board_info.get("product_name") or
-                           board_info.get("model_number"))
+        self._model = (known(board_info.get("product_name")) or
+                       known(board_info.get("model_number")) or
+                       known(asic_info.get("market_name")))
+        if not self._model:
+            # amdsmi may report no product name; fall back to PyTorch's device name.
+            try:
+                self._model = known(torch.cuda.get_device_name(index)) or "AMD GPU"
+            except Exception:
+                self._model = "AMD GPU"
         
         # Get serial number - try multiple sources
-        # Helper to check if value is valid (not empty, not 'N/A')
-        def valid_serial(val):
-            return val and val != 'N/A' and val.strip()
+        valid_serial = known
         
         self._serial = None
         # Try board_info first
@@ -844,25 +900,13 @@ class RocmTelemetry(TelemetryBase):
         # Track if throttling occurred at any point
         self.throttle_detected = False
         self.throttle_count = 0
-        self.power_throttle_count = 0
         self.thermal_throttle_count = 0
+        self._residency_prev = None       # limit counters at the last reading, to see which went up
         # Track if we've warned about unsupported CPU/APU metrics (warn once, not every read)
         self._cpu_power_warned = False
         self._cpu_temp_warned = False
         
-        # Try to get power limit for AMD GPU
-        if self._is_gpu:
-            try:
-                power_cap = amdsmi.amdsmi_get_gpu_power_cap(self.handle)
-                # power_cap returns dict like {'power_cap': <watts>}
-                self.power_limit_W = power_cap.get('power_cap', None)
-                if self.power_limit_W:
-                    self.power_limit_W = self.power_limit_W  # Already in watts
-            except Exception as e:
-                logging.debug(f"AMD GPU {index} power cap query failed: {e}")
-                self.power_limit_W = None
-        else:
-            self.power_limit_W = None
+        self.power_limit_W = _amd_power_limit_w(amdsmi, self.handle, index) if self._is_gpu else None
 
     def read(self):
         if self._is_gpu:  # GPU
@@ -915,28 +959,42 @@ class RocmTelemetry(TelemetryBase):
                 logging.warning(f"AMD memory usage read failed: {e}")
                 mem_used_MB = mem_total_MB = mem_free_MB = "N/A"
             
-            # AMD throttle detection (from metrics dict we already fetched)
-            # throttle_status is a bitmask - decode different throttle reasons
+            # AMD throttle detection, from the metrics already fetched above.
+            # Newer GPUs report "N/A" in throttle_status and count the time spent at each limit
+            # instead. If a counter went up since the last reading, the GPU hit that limit in between.
+            # Only temperature limits count as throttling. Running at the power cap is normal under
+            # full load, so it is not reported (the NVIDIA code ignores its software power cap too).
+            # Older GPUs report a throttle_status bitmask instead of the counters.
             throttled = 0
             thermal_slowdown = 0  # Per-sample thermal flag (melt mode ignores power-cap throttling)
             throttle_reason = ""
             try:
-                throttle_status = metrics.get('throttle_status', 0)
-                if throttle_status != 0:
+                rises = self._residency_rises(metrics)
+                if rises is not None:
+                    thermal = [name for name in _AMD_THERMAL_RESIDENCY if rises.get(name, 0) > 0]
+                    if thermal:
+                        throttled = thermal_slowdown = 1
+                        self.throttle_detected = True
+                        self.throttle_count += 1
+                        self.thermal_throttle_count += 1
+                        throttle_reason = "THERMAL(" + ",".join(thermal) + ")"
+                        logging.debug(f"AMD GPU throttle: {throttle_reason}")
+                    raw_status = None                  # the counters are trusted; ignore the bitmask
+                else:
+                    raw_status = metrics.get('throttle_status', 0)
+                # amdsmi reports an unsupported field as "N/A". That means unknown, not throttled.
+                throttle_status = raw_status if isinstance(raw_status, int) and not isinstance(raw_status, bool) else 0
+                # Bit meanings vary between GPU generations. Bit 0 is the power cap, which is normal, so it is ignored.
+                if throttle_status & ~0x1:
                     throttled = 1
                     self.throttle_detected = True
                     self.throttle_count += 1
                     
-                    # Decode throttle_status bitmask (AMD ROCm SMI definitions)
-                    # These are common throttle reason bits - actual values may vary by ASIC
                     reasons = []
-                    if throttle_status & 0x1:  # Power cap
-                        reasons.append("POWER")
-                        self.power_throttle_count = getattr(self, 'power_throttle_count', 0) + 1
                     if throttle_status & 0x2:  # Thermal limit
                         reasons.append("THERMAL")
                         thermal_slowdown = 1
-                        self.thermal_throttle_count = getattr(self, 'thermal_throttle_count', 0) + 1
+                        self.thermal_throttle_count += 1
                     if throttle_status & 0x4:  # Current limit
                         reasons.append("CURRENT")
                     if not reasons:
@@ -1020,13 +1078,31 @@ class RocmTelemetry(TelemetryBase):
                 stats[f"{key}_max"] = max(vals)
         return stats
     
+    def _residency_rises(self, metrics) -> Optional[Dict[str, int]]:
+        """Return how much each limit counter went up since the previous reading.
+
+        Returns None if this GPU has none of these counters (the caller then uses throttle_status),
+        and an empty dict on the first reading, when there is nothing to compare with.
+        """
+        current = {name: metrics.get(field) for name, field in _AMD_RESIDENCY_FIELDS.items()}
+        current = {name: v for name, v in current.items() if isinstance(v, int) and not isinstance(v, bool)}
+        if not current:
+            return None
+        previous, self._residency_prev = self._residency_prev, current
+        if previous is None:
+            return {}
+        return {name: v - previous[name] for name, v in current.items()
+                if name in previous and v >= previous[name]}      # skip a counter that went down (wrapped or reset)
+
     def reset_stats(self):
         """Clear accumulated statistics to start fresh."""
         for key in self.readings:
             self.readings[key] = []
         self.throttle_detected = False
         self.throttle_count = 0
-    
+        self.thermal_throttle_count = 0
+        self._residency_prev = None       # limit time from before the reset is not charged to the next benchmark
+
     def check_thermal_warnings(self, log=None, temp_warn=90.0, temp_critical=95.0, power_warn_pct=98.0) -> Dict[str, Any]:
         """Check for thermal or power warnings on AMD GPU/APU.
         
@@ -1763,13 +1839,17 @@ class CpuTelemetry(TelemetryBase):
 
 # ── Factory selecting best available backend ───────────────────────────
 def make_telemetry(index: int, device: torch.device) -> TelemetryBase:
-    if shutil.which("nvidia-smi") and not shutil.which("rocm-smi"):
+    # Use AMD telemetry if PyTorch was built for ROCm or rocm-smi is installed. The ROCm build is
+    # the more reliable sign: newer ROCm releases deprecate rocm-smi, and it is often not on PATH.
+    # The amd-smi tool alone is not used as a sign: hosts with AMD CPUs and NVIDIA GPUs may have it.
+    rocm = bool(getattr(torch.version, "hip", None)) or shutil.which("rocm-smi")
+    if shutil.which("nvidia-smi") and not rocm:
         try:
             import pynvml
             return NVMLTelemetry(index)
         except Exception as e:
             print(f"Warning: Could not initialize Nvidia telemetry {e}")
-    if shutil.which("rocm-smi"):
+    if rocm:
         try:
             return RocmTelemetry(index)
         except Exception as e:
@@ -1821,9 +1901,50 @@ MELT_TEMP_SIBLING_WARN_C = 5.0    # Multi-GPU parent: warn when a GPU ends the d
                                   # Healthy GPUs end within ~2 °C of each other (4 GH200 nodes);
                                   # field run 5 GPU1 ended +8.1 °C, field run 3 GPU2 +10.7 °C
 MELT_SIBLING_POWER_TOLERANCE_PCT = 5.0   # Siblings must draw mean power within this % of each other
+
+STANDARD_PRECISIONS = ("bfloat16", "float16", "float32", "float64", "complex64", "complex128")
+
+
+class LowPrecisionFormat(NamedTuple):
+    """Properties of one low-precision format accepted by --precision-gemm."""
+    element_bytes: float           # bytes per value; 0.5 for FP4, which packs two values per byte
+    scale_block: Optional[int]     # block size: how many values along K share one scale factor (MX, NVFP4)
+    fixed_scaling: Optional[str]   # scaling mode the format always uses (MX, NVFP4); None for FP8 and INT8
+    scaling_is_chosen: bool        # True for FP8, where --gemm-scaling picks the scaling mode
+    output_bytes: int              # bytes per result value: bfloat16 for the float formats, int32 for INT8
+    unit: str
+    fp32_reference: bool           # results can be checked against FP32 math (INT8 is checked exactly instead)
+    baseline_key: str              # baseline-file key holding the GPU's peak rate for this format
+
+
+LOW_PRECISION_GEMM_FORMATS: Dict[str, LowPrecisionFormat] = {
+    "float8_e4m3fn": LowPrecisionFormat(element_bytes=1, scale_block=None, fixed_scaling=None,
+                                        scaling_is_chosen=True, output_bytes=2, unit="GFLOP/s",
+                                        fp32_reference=True, baseline_key="fp8_tflops"),
+    "float8_e5m2": LowPrecisionFormat(element_bytes=1, scale_block=None, fixed_scaling=None,
+                                      scaling_is_chosen=True, output_bytes=2, unit="GFLOP/s",
+                                      fp32_reference=True, baseline_key="fp8_tflops"),
+    "mxfp8": LowPrecisionFormat(element_bytes=1, scale_block=32, fixed_scaling="BlockWise1x32",
+                                scaling_is_chosen=False, output_bytes=2, unit="GFLOP/s",
+                                fp32_reference=True, baseline_key="fp8_tflops"),
+    "mxfp4": LowPrecisionFormat(element_bytes=0.5, scale_block=32, fixed_scaling="BlockWise1x32",
+                                scaling_is_chosen=False, output_bytes=2, unit="GFLOP/s",
+                                fp32_reference=True, baseline_key="fp4_tflops"),
+    "nvfp4": LowPrecisionFormat(element_bytes=0.5, scale_block=16, fixed_scaling="BlockWise1x16",
+                                scaling_is_chosen=False, output_bytes=2, unit="GFLOP/s",
+                                fp32_reference=True, baseline_key="fp4_tflops"),
+    "int8": LowPrecisionFormat(element_bytes=1, scale_block=None, fixed_scaling=None,
+                               scaling_is_chosen=False, output_bytes=4, unit="GOP/s",
+                               fp32_reference=False, baseline_key="int8_tops"),
+}
+GEMM_PRECISION_CHOICES = STANDARD_PRECISIONS + tuple(LOW_PRECISION_GEMM_FORMATS)
+GEMM_SCALING_CHOICES = ("TensorWise", "RowWise", "BlockWise1x128", "BlockWise128x128")  # FP8 only
+DEFAULT_GEMM_SCALING = "TensorWise"
+
 DTYPE_BYTES = {
     "float16": 2, "bfloat16": 2, "float32": 4, "float64": 8,
     "complex64": 8, "complex128": 16,
+    **{name: fmt.element_bytes for name, fmt in LOW_PRECISION_GEMM_FORMATS.items()},
 }
 MELT_MAX_WORKING_SET_MB = 4096  # --stress-test cap on melt operands (A+B); the cool gap only needs
                                 # ~100 ms of H2D traffic, and the host mirrors this footprint
@@ -2314,6 +2435,111 @@ def _is_melt(bench: dict) -> bool:
     return bench.get('name') == MELT_BENCHMARK_NAME
 
 
+SKIPPED_STATUS = "SKIPPED"
+EXIT_CORRECTNESS_FAILURE = 3
+# Per-GPU correctness data in a result's params; ignored when matching the same test across GPUs.
+_CORRECTNESS_PARAM_KEYS = ('result_checksum', 'correctness')
+
+
+def skipped_benchmark(name: str, dtype: str, unit: str, reason: str) -> dict:
+    """Build the record a benchmark returns when it cannot run on this device.
+
+    A benchmark that tried to run and failed returns None instead.
+    """
+    return {'name': name, 'status': SKIPPED_STATUS, 'unit': unit, 'reason': reason, 'params': {'dtype': dtype}}
+
+
+def is_skipped(record) -> bool:
+    return isinstance(record, dict) and record.get('status') == SKIPPED_STATUS
+
+
+def correctness_failures(bench: dict) -> List[str]:
+    """List the reasons this result is wrong; empty if it passed every correctness check."""
+    return list(bench.get('params', {}).get('correctness', {}).get('failures', []))
+
+
+def _comparable_params(params: dict) -> dict:
+    """Return params without the per-GPU correctness data, so the same test on different GPUs compares equal."""
+    return {key: value for key, value in params.items() if key not in _CORRECTNESS_PARAM_KEYS}
+
+
+def checksum_mismatches(checksums: Dict[int, str]) -> Dict[int, int]:
+    """Find the GPUs whose result checksum disagrees, and name a GPU each one disagrees with.
+
+    Returns {gpu: other_gpu}, or {} when every checksum matches. If more than half
+    of the GPUs agree, each GPU outside that majority is flagged against the
+    lowest-numbered majority GPU. If no checksum has a majority, every GPU is
+    flagged against the lowest-numbered GPU whose checksum differs from its own.
+    """
+    counts = collections.Counter(checksums.values())
+    if len(counts) <= 1:
+        return {}
+    majority, votes = counts.most_common(1)[0]
+    if 2 * votes > len(checksums):
+        reference = min(gpu for gpu, checksum in checksums.items() if checksum == majority)
+        return {gpu: reference for gpu, checksum in checksums.items() if checksum != majority}
+    return {gpu: min(other for other, theirs in checksums.items() if theirs != checksum)
+            for gpu, checksum in checksums.items()}
+
+
+def _checksum_groups(results: List[dict]) -> List[Dict[int, dict]]:
+    """Group the benchmarks that should give identical results on different GPUs.
+
+    Benchmarks belong together when they ran on the same GPU model with the same benchmark,
+    format, scaling, seed, shape and method, and are the same repeat: with --repeats, each
+    GPU's first run is compared with the other GPUs' first runs, and so on.
+    Returns a list of {gpu_index: benchmark} groups."""
+    groups: Dict[tuple, Dict[int, dict]] = {}
+    for result in results:
+        occurrences = collections.Counter()
+        for bench in result.get('benchmarks', []):
+            params = (bench or {}).get('params', {})
+            if 'result_checksum' not in params:
+                continue
+            key = (result.get('model'), bench['name'], params.get('dtype'), params.get('format'),
+                   params.get('scaling'), params.get('seed'), params.get('batch'), params.get('m'),
+                   params.get('n'), params.get('k'), params.get('method'))
+            occurrences[key] += 1
+            groups.setdefault(key + (occurrences[key],), {})[result['gpu_index']] = bench
+    return list(groups.values())
+
+
+def annotate_cross_gpu_checksums(results: List[dict]) -> None:
+    """Mark each checksummed benchmark as matching the other GPUs or not; a mismatch is a correctness failure."""
+    for members in _checksum_groups(results):
+        if len(members) < 2:
+            continue
+        mismatches = checksum_mismatches({gpu: b['params']['result_checksum'] for gpu, b in members.items()})
+        for gpu, bench in members.items():
+            correctness = bench['params'].setdefault('correctness', {})
+            correctness['cross_gpu'] = "mismatch" if gpu in mismatches else "match"
+            if gpu in mismatches:
+                correctness.setdefault('failures', []).append(f"{CROSS_GPU_FAILURE_PREFIX} {mismatches[gpu]}")
+
+
+CROSS_GPU_FAILURE_PREFIX = "Differs from GPU"
+
+
+def cross_gpu_only_failures(results: List[dict]) -> int:
+    """Count benchmarks whose only failure is a mismatch with another GPU.
+
+    The per-GPU workers counted these as passed: the mismatch is found only after every GPU finishes.
+    """
+    return sum(1 for result in results for bench in result.get('benchmarks', []) if bench
+               and correctness_failures(bench)
+               and all(f.startswith(CROSS_GPU_FAILURE_PREFIX) for f in correctness_failures(bench)))
+
+
+def run_exit_code(results: List[dict]) -> int:
+    """Return the run's exit code: EXIT_CORRECTNESS_FAILURE if any benchmark on any device gave a wrong result, else 0."""
+    wrong = any(correctness_failures(bench) for result in results for bench in result.get('benchmarks', []) if bench)
+    return EXIT_CORRECTNESS_FAILURE if wrong else 0
+
+
+def all_benchmarks_skipped(results: List[dict]) -> bool:
+    return any(r.get('skipped') for r in results) and not any(r.get('benchmarks') for r in results)
+
+
 def _format_melt_duration(seconds: float) -> str:
     """``"45 s"`` below two minutes, ``"78.4 min"`` above — melts span both scales."""
     return f"{seconds:.0f} s" if seconds < 120 else f"{seconds / 60:.1f} min"
@@ -2364,13 +2590,21 @@ def _unsettled_melts(benchmarks: List[dict]) -> List[dict]:
 
 
 def _run_closing_line(dev_label: str, benchmarks: List[dict]) -> str:
-    """``[OK] ...`` unless a melt on this device did not settle — then say so last, where eyes land."""
+    """Return the last line logged for a device: [OK], or [FAIL] if a melt did not settle or a result was wrong.
+
+    A failure goes last because that is where the reader looks.
+    """
     unsettled = _unsettled_melts(benchmarks)
-    if not unsettled:
-        return f"[OK] Benchmark run finished on {dev_label}"
-    runtime_s = unsettled[-1].get('runtime_s') or 0.0
-    return (f"[FAIL] Melt: {dev_label} NOT SETTLED after {_format_melt_duration(runtime_s)} "
-            f"— see 'NOT SETTLED' line above")
+    if unsettled:
+        runtime_s = unsettled[-1].get('runtime_s') or 0.0
+        return (f"[FAIL] Melt: {dev_label} NOT SETTLED after {_format_melt_duration(runtime_s)} "
+                f"— see 'NOT SETTLED' line above")
+    wrong = [b for b in benchmarks if b and correctness_failures(b)]
+    if wrong:
+        bench = wrong[0]
+        return (f"[FAIL] Correctness: {bench['name']} ({bench['params'].get('dtype')}) on {dev_label}: "
+                f"{'; '.join(correctness_failures(bench))}")
+    return f"[OK] Benchmark run finished on {dev_label}"
 
 
 def _multi_gpu_melt_closing_line(results: List[dict]) -> Optional[str]:
@@ -2380,6 +2614,20 @@ def _multi_gpu_melt_closing_line(results: List[dict]) -> Optional[str]:
         return None
     gpus = ", ".join(f"GPU {g}" for g in sorted(failed))
     return f"[FAIL] Melt: NOT SETTLED on {gpus} — see 'NOT SETTLED' lines above"
+
+
+def _gpus_with_wrong_results(results: List[dict]) -> str:
+    """List the GPUs with a correctness failure, e.g. "GPU 1, GPU 3"; empty if there are none."""
+    failed = sorted({r['gpu_index'] for r in results for b in r.get('benchmarks', []) if b and correctness_failures(b)})
+    return ", ".join(f"GPU {g}" for g in failed)
+
+
+def _multi_gpu_correctness_closing_line(results: List[dict]) -> Optional[str]:
+    """Return a multi-GPU run's closing [FAIL] line naming every GPU with a wrong or inconsistent result, or None."""
+    gpus = _gpus_with_wrong_results(results)
+    if not gpus:
+        return None
+    return f"[FAIL] Correctness: wrong or inconsistent results on {gpus}; see the summary table"
 
 
 class _SiblingTempWarning(NamedTuple):
@@ -2472,10 +2720,19 @@ def _melt_sibling_warn_threshold(results: List[dict], args) -> float:
 
 
 def _summary_status(bench: dict, tel_stats: dict, efficiency_warn_pct: float) -> Tuple[str, str]:
-    """Return ``(status, notes)`` for one benchmark on one GPU."""
+    """Return ``(status, notes)`` for one benchmark on one GPU. A wrong result is FAIL, however well it performed."""
     if _is_melt(bench):
         return _melt_status(bench)
-    throttled = tel_stats.get('throttled', False) or bench.get('telemetry', {}).get('throttled', False)
+    status, note = _performance_status(bench, tel_stats, efficiency_warn_pct)
+    failures = correctness_failures(bench)
+    if failures:
+        return "FAIL", "; ".join(failures + ([note] if note else []))
+    return status, note
+
+
+def _performance_status(bench: dict, tel_stats: dict, efficiency_warn_pct: float) -> Tuple[str, str]:
+    throttled = (bench.get('throttled', False) or tel_stats.get('throttled', False)
+                 or bench.get('telemetry', {}).get('throttled', False))
     efficiency = bench.get('efficiency_pct', None)
     if throttled:
         return "FAIL", "Throttled"
@@ -2498,12 +2755,39 @@ def _summary_display_label(bench: dict, dtype: str) -> str:
 
 def _mark_fastest(group_results: List[dict]) -> None:
     """Annotate the fastest clean row(s) of a multi-GPU group with "Fastest"."""
-    if len(group_results) <= 1:
+    measured = [r for r in group_results if r['performance'] is not None]
+    if len(measured) <= 1:
         return
-    fastest_perf = max(r['performance'] for r in group_results)
-    for r in group_results:
+    fastest_perf = max(r['performance'] for r in measured)
+    for r in measured:
         if r['performance'] == fastest_perf and not r['notes']:
             r['notes'] = "Fastest"
+
+
+def _summary_group(groups: Dict[str, dict], test_key: str, record: dict, dtype: str) -> dict:
+    if test_key not in groups:
+        groups[test_key] = {
+            'name': record['name'],
+            'dtype': dtype,
+            'unit': record['unit'],
+            'display_label': _summary_display_label(record, dtype),
+            'results': [],
+        }
+    return groups[test_key]
+
+
+def _skipped_summary_row(skip: dict, gpu_idx: int, serial: str) -> dict:
+    return {'gpu': gpu_idx, 'serial': serial, 'performance': None, 'power_avg': None, 'temp_max': None,
+            'status': SKIPPED_STATUS, 'notes': skip['reason']}
+
+
+def _format_summary_table_row(r: dict, unit: str) -> str:
+    """Format one row of the multi-GPU BENCHMARK SUMMARY table; a SKIPPED row shows N/A for its numbers."""
+    perf_str = f"{r['performance']:.1f} {unit}" if r['performance'] is not None else "N/A"
+    power_str = f"{r['power_avg']:.0f}W" if r['power_avg'] else "N/A"
+    temp_str = f"{r['temp_max']:.0f}C" if r['temp_max'] else "N/A"
+    return (f"{r['gpu']:<4} | {r['serial']:<12} | {perf_str:<13} | {power_str:<10} | {temp_str:<9} | "
+            f"{r['status']:<6} | {r['notes']}")
 
 
 def _group_summary_benchmarks(results: List[dict], efficiency_warn_pct: float) -> Dict[str, dict]:
@@ -2511,7 +2795,8 @@ def _group_summary_benchmarks(results: List[dict], efficiency_warn_pct: float) -
 
     Groups are keyed by position index + name + dtype so that distinct
     config entries for the same benchmark (e.g. memory_traffic streaming
-    vs random) stay separate.  Each group's ``results`` are sorted by GPU
+    vs random) stay separate.  SKIPPED benchmarks get groups of their
+    own, whose keys sort after every completed one.  Each group's ``results`` are sorted by GPU
     index and the fastest clean row is marked when >1 GPU ran the test.
     """
     groups: Dict[str, dict] = {}
@@ -2524,19 +2809,11 @@ def _group_summary_benchmarks(results: List[dict], efficiency_warn_pct: float) -
             if not bench:
                 continue
             dtype = bench.get('params', {}).get('dtype', 'unknown')
-            test_key = f"{bench_idx:03d}_{bench['name']}_{dtype}"
-            if test_key not in groups:
-                groups[test_key] = {
-                    'name': bench['name'],
-                    'dtype': dtype,
-                    'unit': bench['unit'],
-                    'display_label': _summary_display_label(bench, dtype),
-                    'results': [],
-                }
+            group = _summary_group(groups, f"{bench_idx:03d}_{bench['name']}_{dtype}", bench, dtype)
             status, notes = _summary_status(bench, tel_stats, efficiency_warn_pct)
             # Use per-benchmark telemetry if available, fallback to overall stats
             bench_tel = bench.get('telemetry', {})
-            groups[test_key]['results'].append({
+            group['results'].append({
                 'gpu': gpu_idx,
                 'serial': serial,
                 'performance': _summary_performance(bench),
@@ -2545,6 +2822,11 @@ def _group_summary_benchmarks(results: List[dict], efficiency_warn_pct: float) -
                 'status': status,
                 'notes': notes,
             })
+
+        for skip_idx, skip in enumerate(result.get('skipped', [])):
+            dtype = skip['params']['dtype']
+            group = _summary_group(groups, f"skip_{skip_idx:03d}_{skip['name']}_{dtype}", skip, dtype)
+            group['results'].append(_skipped_summary_row(skip, gpu_idx, serial))
 
     for group in groups.values():
         group['results'].sort(key=lambda r: r['gpu'])
@@ -2678,10 +2960,20 @@ class SyslogReporter:
         self._syslog.syslog(self._priority(row), line)
         return line
 
-    def run_end(self, passed: int, failed: int, elapsed: float) -> str:
+    def bench_skip(self, row: dict) -> str:
+        """Log a BENCH_SKIP line for a benchmark that could not run on this device.
+
+        It is logged at NOTICE priority, not as an error, because a skip says nothing bad about the hardware.
+        """
+        line = f"BENCH_SKIP {self._kv(row)}"
+        self._syslog.syslog(self._syslog.LOG_NOTICE, line)
+        return line
+
+    def run_end(self, passed: int, failed: int, elapsed: float, skipped: int = 0) -> str:
         from datetime import datetime, timezone
         ts = datetime.now(timezone.utc).isoformat()
-        msg = f"RUN_END run_id={self.run_id} ts={ts} passed={passed} failed={failed} total_elapsed={elapsed:.1f}s"
+        msg = (f"RUN_END run_id={self.run_id} ts={ts} passed={passed} failed={failed} skipped={skipped} "
+               f"total_elapsed={elapsed:.1f}s")
         self._syslog.syslog(self._syslog.LOG_INFO, msg)
         return msg
 
@@ -2778,6 +3070,11 @@ def _build_syslog_row(perf: dict, tel_data: dict, gpu_index: int,
         if perf.get('settle_s') is not None:
             row['settle_s'] = f"{perf['settle_s']:.1f}"
 
+    failures = correctness_failures(perf)
+    if failures:
+        row['status'] = 'FAIL'
+        row['correctness'] = '; '.join(failures)
+
     if verbose:
         row.update({
             'sm_util_mean':     f"{tel_s['sm_util_mean']:.0f}" if 'sm_util_mean' in tel_s else '',
@@ -2788,6 +3085,33 @@ def _build_syslog_row(perf: dict, tel_data: dict, gpu_index: int,
         })
 
     return row
+
+
+def _build_syslog_skip_row(skip: dict, tel_data: dict, gpu_index: int, run_id: str = "") -> dict:
+    """Build the key=value fields of a BENCH_SKIP line: which GPU skipped which benchmark, and why."""
+    import socket
+    row: dict = {'run_id': run_id} if run_id else {}
+    row.update({
+        'hostname':  tel_data.get('hostname') or socket.gethostname().split('.', 1)[0],
+        'gpu':       gpu_index,
+        'gpu_model': tel_data.get('model', ''),
+        'serial':    tel_data.get('serial', ''),
+        'benchmark': skip['name'],
+        'dtype':     skip['params']['dtype'],
+        'status':    SKIPPED_STATUS,
+        'reason':    skip['reason'],
+    })
+    return row
+
+
+def _syslog_tally_key(perf) -> str:
+    """Return which RUN_END count a benchmark adds to: "failed" if it errored or gave a wrong result,
+    "skipped" if it could not run, otherwise "passed"."""
+    if is_skipped(perf):
+        return "skipped"
+    if perf is None or correctness_failures(perf):
+        return "failed"
+    return "passed"
 
 
 def _log_summary(name, vals, unit, logger, tel, device, params=None, baselines=None, verbose=False, skip_telemetry=10, tel_thread=None, runtime_s=None):
@@ -2853,7 +3177,21 @@ def _log_summary(name, vals, unit, logger, tel, device, params=None, baselines=N
                 reasons.append(f"HW_POWER_BRAKE({tel.power_limit_count}x)")
             throttle_msg = f" [THROTTLED: {', '.join(reasons)}]"
         else:  # AMD
-            throttle_msg = f" [THROTTLED ({tel.throttle_count}x readings)]"
+            reasons = []
+            if getattr(tel, 'thermal_throttle_count', 0):
+                reasons.append(f"THERMAL({tel.thermal_throttle_count}x)")
+            throttle_msg = (f" [THROTTLED: {', '.join(reasons)}]" if reasons
+                            else f" [THROTTLED ({tel.throttle_count}x readings)]")
+
+    # Record throttling in every mode, not only --verbose: the summary table uses it to set the status
+    if hasattr(tel, 'throttle_detected') and tel.throttle_detected:
+        perf_summary['throttled'] = True
+        if hasattr(tel, 'hw_slowdown_count'):  # NVIDIA
+            perf_summary['hw_thermal_count'] = tel.hw_slowdown_count
+            perf_summary['sw_thermal_count'] = tel.sw_slowdown_count
+            perf_summary['power_limit_count'] = tel.power_limit_count
+        else:  # AMD
+            perf_summary['throttle_count'] = tel.throttle_count
     
     # Skip detailed logging in verbose mode - just return summary data
     # In verbose mode, user sees CSV rows during run and table at end
@@ -2878,16 +3216,6 @@ def _log_summary(name, vals, unit, logger, tel, device, params=None, baselines=N
                 perf_summary['gflops_per_watt'] = s['mean'] / avg_power
             elif unit == "GB/s" and avg_power > 0:
                 perf_summary['gbps_per_watt'] = s['mean'] / avg_power
-        
-        # Include throttle statistics in summary for verbose mode
-        if hasattr(tel, 'throttle_detected') and tel.throttle_detected:
-            perf_summary['throttled'] = True
-            if hasattr(tel, 'hw_slowdown_count'):  # NVIDIA
-                perf_summary['hw_thermal_count'] = tel.hw_slowdown_count
-                perf_summary['sw_thermal_count'] = tel.sw_slowdown_count
-                perf_summary['power_limit_count'] = tel.power_limit_count
-            else:  # AMD
-                perf_summary['throttle_count'] = tel.throttle_count
         
         return perf_summary
     
@@ -3170,33 +3498,47 @@ def distribute_cpus_for_gpus(gpu_indices: List[int]) -> Dict[int, List[int]]:
     """
     numa_to_gpus = get_gpu_numa_mapping(gpu_indices)
     gpu_to_cpus = {}
+    allowed = _STARTUP_CPU_AFFINITY
+    # GPUs whose NUMA node has none of the CPUs this process may use (e.g. a batch job's limit)
+    gpus_without_local_cpus = []
     
     for numa_node, gpus_on_node in numa_to_gpus.items():
         all_cpus = get_numa_cpus(numa_node)
-        if not all_cpus:
-            continue
-        
-        num_gpus = len(gpus_on_node)
-        telemetry_cpu = all_cpus[-1]  # Last CPU in NUMA domain for telemetry
-        
-        # Reserve: core 0 (interrupts) + last core (telemetry)
-        # Benchmark CPUs start from core 1
-        if len(all_cpus) > 2:
-            benchmark_cpus = all_cpus[1:-1]  # Skip first and last
-        elif len(all_cpus) == 2:
-            benchmark_cpus = [all_cpus[0]]  # Use first, last is telemetry
-        else:
-            benchmark_cpus = all_cpus  # Single core, must share
-        
-        # Assign one benchmark CPU per GPU
-        for i, gpu_idx in enumerate(sorted(gpus_on_node)):
-            if i < len(benchmark_cpus):
-                gpu_to_cpus[gpu_idx] = [benchmark_cpus[i], telemetry_cpu]
-            else:
-                # More GPUs than benchmark CPUs - wrap around
-                gpu_to_cpus[gpu_idx] = [benchmark_cpus[i % len(benchmark_cpus)], telemetry_cpu]
+        if allowed:
+            # Keep only the CPUs this process may use; pinning to any other CPU fails.
+            all_cpus = [c for c in all_cpus if c in allowed]
+            if not all_cpus:
+                gpus_without_local_cpus.extend(gpus_on_node)
+                continue
+        if all_cpus:
+            _assign_cpus(sorted(gpus_on_node), all_cpus, gpu_to_cpus)
+    
+    if gpus_without_local_cpus:
+        # Give these GPUs allowed CPUs that no other GPU has taken, so they do not all land on one
+        # core. If every allowed CPU is already taken, share them.
+        used = {c for cpus in gpu_to_cpus.values() for c in cpus}
+        pool = [c for c in sorted(allowed) if c not in used] or sorted(allowed)
+        _assign_cpus(sorted(gpus_without_local_cpus), pool, gpu_to_cpus)
     
     return gpu_to_cpus
+
+
+def _assign_cpus(gpus: List[int], cpus: List[int], gpu_to_cpus: Dict[int, List[int]]) -> None:
+    """Give each GPU one benchmark CPU plus the shared telemetry CPU, recording them in gpu_to_cpus.
+
+    The first CPU is kept free for interrupts and the last runs telemetry, so benchmark CPUs come
+    from those in between. With fewer than three CPUs, some must be shared. If there are more
+    GPUs than benchmark CPUs, the GPUs take turns.
+    """
+    telemetry_cpu = cpus[-1]
+    if len(cpus) > 2:
+        benchmark_cpus = cpus[1:-1]
+    elif len(cpus) == 2:
+        benchmark_cpus = [cpus[0]]
+    else:
+        benchmark_cpus = cpus           # single core, must share
+    for i, gpu_idx in enumerate(gpus):
+        gpu_to_cpus[gpu_idx] = [benchmark_cpus[i % len(benchmark_cpus)], telemetry_cpu]   # out of CPUs: start over
 
 
 def parse_cpu_gpu_map(map_str: str) -> Dict[int, List[int]]:
@@ -3495,7 +3837,15 @@ def calculate_stress_params(benchmark: str, precision: str, available_mb: float,
     
     params = {}
     
-    if benchmark == "gemm":
+    if benchmark == "gemm" and precision in LOW_PRECISION_GEMM_FORMATS:
+        scaling = getattr(args, 'gemm_scaling', DEFAULT_GEMM_SCALING) if args else DEFAULT_GEMM_SCALING
+        batch, side = _low_precision_gemm_stress_dims(usable_bytes, precision, scaling)
+        params = {"m": side, "n": side, "k": side, "batch_count_gemm": batch}
+        est_mb = low_precision_gemm_bytes(precision, scaling, batch, side, side, side) / 1024**2
+        log.info(f"[Stress Test] GEMM ({gemm_dtype_label(precision, scaling)}): {batch}x{side}x{side}x{side} "
+                 f"(est {est_mb:.0f}MB of {available_mb:.0f}MB available)")
+
+    elif benchmark == "gemm":
         batch, side = _square_gemm_stress_dims(usable_bytes, bytes_per_elem)
         params = {"m": side, "n": side, "k": side, "batch_count_gemm": batch}
         est_mb = batch * 3 * side * side * bytes_per_elem / 1024**2
@@ -3668,6 +4018,8 @@ def should_continue_iterations(args, iteration: int, vals: List[float], start_ti
 # ───────────────────────────────────────────────────────────────────────
 # 5.  BENCHMARKS  ───────────────────────────────────────────────────────
 def batched_gemm_test(a, dev, log, tel, tel_thread, prn):
+    if a.precision_gemm in LOW_PRECISION_GEMM_FORMATS:
+        return low_precision_gemm_test(a, dev, log, tel, tel_thread, prn)
     gpu_id = tel_thread.get_latest().get('device_id', '?')
     try:
         dtype = getattr(torch, a.precision_gemm)
@@ -3733,6 +4085,904 @@ def batched_gemm_test(a, dev, log, tel, tel_thread, prn):
         import traceback
         log.error(f"[{dev_label_str} Batched GEMM] Traceback: {traceback.format_exc()}")
         return None
+
+
+# ───────────────────────────────────────────────────────────────────────
+# 5′. LOW-PRECISION GEMM (FP8 / MX / NVFP4 / INT8)  ─────────────────────
+# These formats run on their own path, not batched_gemm_test's torch.matmul. PyTorch's
+# low-precision matmuls take one matrix pair at a time, so a batch is a loop.
+
+# Every GPU in a run generates the same random inputs from this seed, so their results
+# can be compared exactly: a GPU whose answer differs from its peers is faulty.
+# 1939 is the year HP was founded.
+DEFAULT_GEMM_SEED = 1939
+GEMM_SEED_LIMIT = 2**64                # seeds must be below this (PyTorch's limit)
+
+# Size of the small multiply run at startup to check that a format works on this GPU.
+LOW_PRECISION_PROBE_SIDE = 128
+
+# How close each result must be to the same multiply done in FP32. Two allowances add up:
+#  - one bfloat16 rounding step of the value, because the GPU stores results in bfloat16;
+#  - a small share of the size of the summed terms, for rounding while adding up K products.
+#    It is full up to K = 512 and shrinks for larger K, because rounding errors partly
+#    cancel out over long sums.
+# On the NVIDIA GPUs measured, the largest error used less than a quarter of the allowance;
+# the AMD GPUs tested also stayed within it.
+REFERENCE_RTOL = 2.0 ** -7
+REFERENCE_ATOL_FACTOR = 2.0 ** -11
+REFERENCE_ATOL_FULL_K = 512
+
+# --stress-test makes every matrix side a multiple of this, which every format accepts.
+LOW_PRECISION_STRESS_ALIGNMENT = 128
+
+# Below this much work per multiply, launch overhead dominates the timing; the log says so.
+LAUNCH_BOUND_FLOPS = 1e10
+
+# INT8 inputs are small integers, so the exact answer can be computed for comparison.
+# The check runs in chunks of this many rows to limit memory.
+INT8_OPERAND_RANGE = (-8, 8)
+INT8_REFERENCE_CHUNK_ROWS = 1024
+
+_FP8_FORMATS = tuple(name for name, fmt in LOW_PRECISION_GEMM_FORMATS.items() if fmt.scaling_is_chosen)
+# Element types of the A and B inputs for each format. PyTorch has no kernel that multiplies
+# e5m2 by e5m2, so float8_e5m2 runs with B in e4m3.
+_ELEMENT_DTYPE_NAMES = {
+    "float8_e4m3fn": ("float8_e4m3fn", "float8_e4m3fn"),
+    "float8_e5m2": ("float8_e5m2", "float8_e4m3fn"),
+    "mxfp8": ("float8_e4m3fn", "float8_e4m3fn"),
+    "mxfp4": ("float4_e2m1fn_x2", "float4_e2m1fn_x2"),
+    "nvfp4": ("float4_e2m1fn_x2", "float4_e2m1fn_x2"),
+    "int8": ("int8", "int8"),
+}
+# Some AMD GPUs use "fnuz" FP8 types (no negative zero, a different NaN) instead of the standard ones.
+_FNUZ_DTYPE_NAMES = {"float8_e4m3fn": "float8_e4m3fnuz", "float8_e5m2": "float8_e5m2fnuz"}
+# Type of each format's block scales: MX stores a power of two, NVFP4 an FP8 e4m3 number.
+_BLOCK_SCALE_DTYPE_NAMES = {"mxfp8": "float8_e8m0fnu", "mxfp4": "float8_e8m0fnu", "nvfp4": "float8_e4m3fn"}
+# How each scaling mode scales A and B. The two match, except in BlockWise128x128, where A has one
+# scale per 1x128 strip and B one per 128x128 tile.
+_SCALING_RECIPES = {
+    "TensorWise": ("TensorWise", "TensorWise"),
+    "RowWise": ("RowWise", "RowWise"),
+    "BlockWise1x128": ("BlockWise1x128", "BlockWise1x128"),
+    "BlockWise128x128": ("BlockWise1x128", "BlockWise128x128"),
+    "BlockWise1x32": ("BlockWise1x32", "BlockWise1x32"),
+    "BlockWise1x16": ("BlockWise1x16", "BlockWise1x16"),
+}
+_SWIZZLED_SCALINGS = frozenset({"BlockWise1x32", "BlockWise1x16"})   # modes whose scales CUDA wants swizzled
+
+
+def _block_scales_swizzled() -> bool:
+    """True on CUDA, which wants MX and NVFP4 block scales in a tiled ("swizzled") layout; ROCm wants plain row order."""
+    return not torch.version.hip
+_SCALE_ELEMENT_BYTES = {"TensorWise": 4, "RowWise": 4, "BlockWise1x128": 4, "BlockWise128x128": 4,
+                        "BlockWise1x32": 1, "BlockWise1x16": 1}
+# Scaling modes the older torch._scaled_mm supports, per format. It is the fallback for
+# PyTorch builds without torch.nn.functional.scaled_mm.
+_LEGACY_SCALED_MM_SCALINGS = {"float8_e4m3fn": {"TensorWise", "RowWise"}, "float8_e5m2": {"TensorWise", "RowWise"},
+                              "mxfp8": {"BlockWise1x32"}, "nvfp4": {"BlockWise1x16"}}
+
+
+def gemm_scaling_mode(precision: str, requested: str) -> Optional[str]:
+    """Return the scaling mode a format runs with: the requested one for FP8, the format's fixed one
+    for MX and NVFP4, and None for INT8 and the standard precisions."""
+    fmt = LOW_PRECISION_GEMM_FORMATS.get(precision)
+    if fmt is None:
+        return None
+    return requested if fmt.scaling_is_chosen else fmt.fixed_scaling
+
+
+def gemm_dtype_label(precision: str, scaling: str = DEFAULT_GEMM_SCALING) -> str:
+    """Return the dtype label for logs and results: "float8_e4m3fn/RowWise" for FP8, where the scaling
+    mode changes the kernel, and the precision name alone otherwise."""
+    fmt = LOW_PRECISION_GEMM_FORMATS.get(precision)
+    return f"{precision}/{scaling}" if fmt and fmt.scaling_is_chosen else precision
+
+
+def gemm_option_problem(precision: str, scaling: str, tf32: bool) -> Optional[str]:
+    """Explain why this GEMM precision, scaling and TF32 setting do not go together, or return None.
+
+    Used for both command-line options and YAML config entries.
+    """
+    if precision not in GEMM_PRECISION_CHOICES:
+        return f"unknown GEMM precision '{precision}' (choose from {', '.join(GEMM_PRECISION_CHOICES)})"
+    if scaling not in GEMM_SCALING_CHOICES:
+        return f"unknown GEMM scaling '{scaling}' (choose from {', '.join(GEMM_SCALING_CHOICES)})"
+    fmt = LOW_PRECISION_GEMM_FORMATS.get(precision)
+    if scaling != DEFAULT_GEMM_SCALING and not (fmt and fmt.scaling_is_chosen):
+        own = f"always uses {fmt.fixed_scaling}" if fmt and fmt.fixed_scaling else "is not scaled"
+        return f"GEMM scaling {scaling} applies only to {' and '.join(_FP8_FORMATS)}; {precision} {own}"
+    if tf32 and fmt:
+        return f"TF32 mode applies to float32 GEMMs only and cannot be combined with {precision}"
+    return None
+
+
+def gemm_seed_problem(seed) -> Optional[str]:
+    """Explain why seed is not a valid GEMM seed, or return None. Used for both the command line and YAML."""
+    if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < GEMM_SEED_LIMIT:
+        return f"GEMM seed must be an integer from 0 to 2**64 - 1, got {seed!r}"
+    return None
+
+
+class _ShapeRule(NamedTuple):
+    """A size rule for one GEMM dimension: at least ``minimum``, and a multiple of ``multiple``."""
+    dim: str
+    multiple: int = 1
+    minimum: int = 1
+
+    def violated_by(self, value: int) -> bool:
+        return value < self.minimum or value % self.multiple != 0
+
+    def describe(self) -> str:
+        parts = []
+        if self.minimum > 1:
+            parts.append(f"{self.dim} > {self.minimum - 1}")
+        if self.multiple > 1:
+            parts.append(f"{self.dim} a multiple of {self.multiple}")
+        return " and ".join(parts) or f"{self.dim} >= 1"
+
+
+def _low_precision_shape_rules(precision: str, scaling: Optional[str]) -> List[_ShapeRule]:
+    """The size rules M, K and N must meet for this format and scaling mode."""
+    if precision == "int8":                                    # what torch._int_mm accepts
+        return [_ShapeRule("M", minimum=17), _ShapeRule("K", 8), _ShapeRule("N", 8)]
+    fmt = LOW_PRECISION_GEMM_FORMATS[precision]
+    k_multiple = 32 if fmt.element_bytes < 1 else 16           # FP4 packs 2 values per byte; rows must still be a multiple of 16 bytes
+    k_multiple = max(k_multiple, fmt.scale_block or 1)
+    n_multiple = 16
+    if scaling in ("BlockWise1x128", "BlockWise128x128"):
+        k_multiple = 128
+    if scaling == "BlockWise128x128":
+        n_multiple = 128
+    return [_ShapeRule("M"), _ShapeRule("K", k_multiple), _ShapeRule("N", n_multiple)]
+
+
+def low_precision_shape_problem(precision: str, scaling: str, m: int, n: int, k: int) -> Optional[str]:
+    """Explain why an M x N x K GEMM cannot run in this format, or return None (always None for standard precisions)."""
+    if precision not in LOW_PRECISION_GEMM_FORMATS:
+        return None
+    dims = {"M": m, "N": n, "K": k}
+    for rule in _low_precision_shape_rules(precision, gemm_scaling_mode(precision, scaling)):
+        if rule.violated_by(dims[rule.dim]):
+            return (f"{gemm_dtype_label(precision, scaling)} needs {rule.describe()} "
+                    f"(got {rule.dim}={dims[rule.dim]})")
+    return None
+
+
+def _ceil_div(a: int, b: int) -> int:
+    return -(-a // b)
+
+
+def _round_up(a: int, b: int) -> int:
+    return _ceil_div(a, b) * b
+
+
+def _scale_elements(scaling: Optional[str], m: int, n: int, k: int, block: Optional[int]) -> int:
+    """Count the scale values of one GEMM (A and B together), including any padding PyTorch requires."""
+    if scaling is None:
+        return 0
+    if scaling == "TensorWise":
+        return 2
+    if scaling == "RowWise":
+        return m + n
+    k_blocks_128 = _ceil_div(k, 128)
+    if scaling == "BlockWise1x128":
+        return (m + n) * k_blocks_128
+    if scaling == "BlockWise128x128":
+        return m * k_blocks_128 + _round_up(k_blocks_128, 4) * _ceil_div(n, 128)
+    if not _block_scales_swizzled():               # ROCm: plain row order, no padding
+        return (m + n) * _ceil_div(k, block)
+    k_blocks = _round_up(_ceil_div(k, block), 4)   # CUDA pads rows to a multiple of 128 and scale columns to a multiple of 4
+    return (_round_up(m, 128) + _round_up(n, 128)) * k_blocks
+
+
+def low_precision_gemm_bytes(precision: str, scaling: str, batch: int, m: int, n: int, k: int) -> float:
+    """Estimate the bytes one timed iteration touches: inputs, scales and output of every GEMM in the batch."""
+    fmt = LOW_PRECISION_GEMM_FORMATS[precision]
+    mode = gemm_scaling_mode(precision, scaling)
+    operands = (m * k + k * n) * fmt.element_bytes
+    scales = _scale_elements(mode, m, n, k, fmt.scale_block) * _SCALE_ELEMENT_BYTES.get(mode, 0)
+    return batch * (operands + scales + m * n * fmt.output_bytes)
+
+
+def _launch_bound_note(m: int, n: int, k: int) -> Optional[str]:
+    """A note for the log when each GEMM is too small for a meaningful measurement, else None."""
+    operations = 2 * m * n * k
+    if operations >= LAUNCH_BOUND_FLOPS:
+        return None
+    return (f"each GEMM is only {operations / 1e9:.2f} G operations, so results may be launch-bound; "
+            f"use larger --m/--n/--k (e.g. 8192) for a compute-bound measurement")
+
+
+def _low_precision_gemm_stress_dims(usable_bytes: float, precision: str, scaling: str) -> Tuple[int, int]:
+    """Pick (batch, side) for --stress-test: a square GEMM, side a multiple of LOW_PRECISION_STRESS_ALIGNMENT,
+    as large as fits in usable_bytes with its inputs, scales and output."""
+    fmt = LOW_PRECISION_GEMM_FORMATS[precision]
+    batch = _STRESS_GEMM_BATCH
+    low, high = _STRESS_GEMM_SIDE_RANGE
+    side = int((usable_bytes / (batch * (2 * fmt.element_bytes + fmt.output_bytes))) ** 0.5)
+    side = max(low, min(side, high))
+    side -= side % LOW_PRECISION_STRESS_ALIGNMENT
+    while side > low and low_precision_gemm_bytes(precision, scaling, batch, side, side, side) > usable_bytes:
+        side -= LOW_PRECISION_STRESS_ALIGNMENT
+    return batch, side
+
+
+# ── correctness ────────────────────────────────────────────────────────
+def _correctness_verdict(repeatable: bool, reference: str, bad_values: Optional[int]) -> List[str]:
+    """List why one low-precision GEMM failed its checks; an empty list means it passed."""
+    failures = []
+    if not repeatable:
+        failures.append("Result changed during run")
+    if reference == "fp32" and bad_values != 0:
+        failures.append("Wrong result vs FP32 reference")
+    if reference == "exact" and bad_values != 0:
+        failures.append("Wrong result vs exact integer reference")
+    return failures
+
+
+def _tensor_checksum(tensor: torch.Tensor) -> str:
+    """Return a short fingerprint of the tensor's exact bytes: the first 16 hex digits of their SHA-256 hash.
+
+    Two results with the same checksum are, in practice, bit-for-bit identical.
+    """
+    host = tensor.detach().contiguous().cpu()
+    view = (ctypes.c_char * (host.numel() * host.element_size())).from_address(host.data_ptr())
+    return hashlib.sha256(view).hexdigest()[:16]
+
+
+def _bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """True if both tensors hold exactly the same bits. Unlike ==, this treats a repeated NaN as unchanged."""
+    return a.shape == b.shape and a.dtype == b.dtype and torch.equal(
+        a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+
+def _relative_frobenius_error(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    diff = torch.linalg.norm(actual.to(expected.dtype) - expected)
+    scale = torch.linalg.norm(expected)
+    return float(diff / scale) if scale > 0 else float(diff)
+
+
+@contextlib.contextmanager
+def _highest_matmul_precision():
+    """Force full FP32 matmuls inside the with-block; TF32 would make the reference itself less precise."""
+    previous = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        yield
+    finally:
+        torch.set_float32_matmul_precision(previous)
+
+
+def _free_device_memory_bytes(dev: torch.device) -> Optional[int]:
+    if dev.type != "cuda":
+        return None
+    try:
+        return torch.cuda.mem_get_info(dev)[0]
+    except RuntimeError:
+        return None
+
+
+def _memory_shortfall(dev: torch.device, needed_bytes: int) -> Optional[str]:
+    free = _free_device_memory_bytes(dev)
+    if free is None or needed_bytes <= free * MEMORY_FREE_USAGE_RATIO:
+        return None
+    return f"needs {needed_bytes / 1024**2:.0f} MiB, {free / 1024**2:.0f} MiB free"
+
+
+# ── operands ───────────────────────────────────────────────────────────
+class _GemmShape(NamedTuple):
+    batch: int
+    m: int
+    n: int
+    k: int
+
+
+class _GemmOperands(NamedTuple):
+    a: List[torch.Tensor]                    # one per batch element: M x K, row-major (FP4: two values per byte)
+    b: List[torch.Tensor]                    # one per batch element: K x N, column-major (FP4: two values per byte)
+    scale_a: List[Optional[torch.Tensor]]    # scales passed to the kernel; None for INT8
+    scale_b: List[Optional[torch.Tensor]]
+    decode_scales: Optional[Tuple[torch.Tensor, torch.Tensor]]   # turn element 0 back into real values; None for INT8
+
+    def dequantized(self) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """Return batch element 0's A and B as float32 values, decoded as the kernel decodes them; None for INT8."""
+        if self.decode_scales is None:
+            return None
+        scale_a, scale_b = self.decode_scales
+        return _to_float32(self.a[0], packed_dim=1) * scale_a, _to_float32(self.b[0], packed_dim=0) * scale_b
+
+
+# Value of each of the 16 FP4 (E2M1) codes. The top bit is the sign; every code is a finite number.
+_FP4_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+
+
+def _to_float32(t: torch.Tensor, packed_dim: int) -> torch.Tensor:
+    """Convert t to float32.
+
+    PyTorch cannot convert packed FP4 itself. Each byte is split into its two 4-bit codes, each
+    code is looked up in _FP4_E2M1_VALUES, and the two values are placed side by side along
+    packed_dim (the K dimension)."""
+    if t.dtype != getattr(torch, "float4_e2m1fn_x2", None):
+        return t.float()
+    codes = t.view(torch.uint8)
+    table = torch.tensor(_FP4_E2M1_VALUES, dtype=torch.float32, device=t.device)
+    # It does not matter which half of the byte holds the first value: A and B are packed the same
+    # way, so either order multiplies the same pairs and gives the same sums.
+    pair = torch.stack((table[(codes & 0xF).int()], table[(codes >> 4).int()]), dim=packed_dim + 1)
+    shape = list(t.shape)
+    shape[packed_dim] *= 2
+    return pair.reshape(shape)
+
+
+def _build_low_precision_operands(precision: str, scaling: Optional[str], dtypes, shape: _GemmShape,
+                                  dev: torch.device, seed: int = DEFAULT_GEMM_SEED) -> _GemmOperands:
+    """Generate the inputs and scales from seed, so every GPU builds identical inputs.
+
+    scaling is the mode the format actually runs with (from gemm_scaling_mode).
+    """
+    generator = torch.Generator(device=dev).manual_seed(seed)
+    if precision == "int8":
+        return _int8_operands(shape, dev, generator)
+    if precision in _FP8_FORMATS:
+        return _fp8_operands(scaling, dtypes, shape, dev, generator)
+    return _block_scaled_operands(precision, dtypes, shape, dev, generator)
+
+
+def _randn(rows: int, cols: int, dev: torch.device, generator) -> torch.Tensor:
+    return torch.randn((rows, cols), generator=generator, device=dev, dtype=torch.float32)
+
+
+def _fp8_quantize(x: torch.Tensor, rowwise: bool, dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Scale x to fill the FP8 type's range and convert it.
+
+    Returns the FP8 tensor and the float32 scale that turns it back into real values:
+    one per row for RowWise, otherwise one for the whole tensor.
+    """
+    fmax = torch.finfo(dtype).max
+    amax = x.abs().amax(dim=1, keepdim=True) if rowwise else x.abs().amax()
+    scale = (amax / fmax).clamp(min=torch.finfo(torch.float32).tiny)
+    return (x / scale).clamp(-fmax, fmax).to(dtype), scale
+
+
+def _blockwise_scale(recipe: str, rows: int, k: int, value: torch.Tensor) -> torch.Tensor:
+    """Fill a scale tensor of the shape and layout scaled_mm expects for this block mode with one value.
+
+    Every block gets the same scale, so the exact block layout cannot change the result.
+    """
+    k_blocks = _ceil_div(k, 128)
+    if recipe == "BlockWise1x128":
+        return value.expand(k_blocks, rows).contiguous().t()
+    return value.expand(_ceil_div(rows, 128), _round_up(k_blocks, 4)).contiguous().t()   # BlockWise128x128
+
+
+def _fp8_kernel_scale(recipe: str, decode: torch.Tensor, rows: int, k: int) -> torch.Tensor:
+    """The scale in the form the kernel takes: as is for TensorWise and RowWise, spread over blocks otherwise."""
+    if recipe in ("TensorWise", "RowWise"):
+        return decode
+    return _blockwise_scale(recipe, rows, k, decode)
+
+
+def _fp8_operands(scaling: str, dtypes, shape: _GemmShape, dev: torch.device, generator) -> _GemmOperands:
+    dtype_a, dtype_b = dtypes
+    recipe_a, recipe_b = _SCALING_RECIPES[scaling]
+    rowwise = scaling == "RowWise"
+    a = torch.empty((shape.batch, shape.m, shape.k), dtype=dtype_a, device=dev)
+    b_t = torch.empty((shape.batch, shape.n, shape.k), dtype=dtype_b, device=dev)   # B is built transposed, N x K
+    scales_a, scales_b, decode_scales = [], [], None
+    for i in range(shape.batch):   # one batch element at a time, to limit temporary float32 memory
+        a[i], decode_a = _fp8_quantize(_randn(shape.m, shape.k, dev, generator), rowwise, dtype_a)
+        b_t[i], decode_b_rows = _fp8_quantize(_randn(shape.n, shape.k, dev, generator), rowwise, dtype_b)
+        decode_b = decode_b_rows.t()   # one scale per column of B
+        scales_a.append(_fp8_kernel_scale(recipe_a, decode_a, shape.m, shape.k))
+        scales_b.append(_fp8_kernel_scale(recipe_b, decode_b, shape.n, shape.k))
+        if i == 0:
+            decode_scales = (decode_a, decode_b)
+    return _GemmOperands(list(a), [t.t() for t in b_t], scales_a, scales_b, decode_scales)
+
+
+def _random_fp4(shape: Tuple[int, int, int], dev: torch.device, generator) -> torch.Tensor:
+    """Random packed FP4 data: random bytes, each holding two values. Any byte is valid, since all 16 FP4 codes are finite."""
+    raw = torch.randint(0, 256, shape, dtype=torch.uint8, generator=generator, device=dev)
+    return raw.view(torch.float4_e2m1fn_x2)
+
+
+def _random_fp8(shape: Tuple[int, int, int], dtype, dev: torch.device, generator) -> torch.Tensor:
+    out = torch.empty(shape, dtype=dtype, device=dev)
+    for i in range(shape[0]):
+        out[i] = _randn(shape[1], shape[2], dev, generator).to(dtype)
+    return out
+
+
+def _unit_scales(dtype_name: str, count: int, dev: torch.device) -> torch.Tensor:
+    """Return count scale values of 1.0. With every scale equal, the swizzled layout cannot change the result."""
+    if dtype_name == "float8_e8m0fnu":   # in this type, the byte 127 means 1.0
+        return torch.full((count,), 127, dtype=torch.uint8, device=dev).view(torch.float8_e8m0fnu)
+    return torch.ones(count, device=dev).to(getattr(torch, dtype_name))
+
+
+def _block_scaled_operands(precision: str, dtypes, shape: _GemmShape, dev: torch.device,
+                           generator) -> _GemmOperands:
+    fmt = LOW_PRECISION_GEMM_FORMATS[precision]
+    if fmt.element_bytes < 1:
+        a = _random_fp4((shape.batch, shape.m, shape.k // 2), dev, generator)
+        b_t = _random_fp4((shape.batch, shape.n, shape.k // 2), dev, generator)
+    else:
+        a = _random_fp8((shape.batch, shape.m, shape.k), dtypes[0], dev, generator)
+        b_t = _random_fp8((shape.batch, shape.n, shape.k), dtypes[1], dev, generator)
+    k_blocks = _ceil_div(shape.k, fmt.scale_block)
+    rows_a, rows_b = shape.m, shape.n
+    if _block_scales_swizzled():                 # CUDA pads rows to a multiple of 128 and scale columns to a multiple of 4
+        k_blocks, rows_a, rows_b = _round_up(k_blocks, 4), _round_up(rows_a, 128), _round_up(rows_b, 128)
+    scale_dtype = _BLOCK_SCALE_DTYPE_NAMES[precision]
+    scale_a = _unit_scales(scale_dtype, rows_a * k_blocks, dev)
+    scale_b = _unit_scales(scale_dtype, rows_b * k_blocks, dev)
+    one = torch.ones((), device=dev)
+    decode_scales = (one, one) if fmt.fp32_reference else None
+    return _GemmOperands(list(a), [t.t() for t in b_t], [scale_a] * shape.batch, [scale_b] * shape.batch,
+                         decode_scales)
+
+
+def _int8_operands(shape: _GemmShape, dev: torch.device, generator) -> _GemmOperands:
+    low, high = INT8_OPERAND_RANGE
+    a = torch.randint(low, high, (shape.batch, shape.m, shape.k), dtype=torch.int8, generator=generator, device=dev)
+    # B is stored column-major, as for FP8. With a row-major B, torch._int_mm uses a much slower kernel.
+    b_t = torch.randint(low, high, (shape.batch, shape.n, shape.k), dtype=torch.int8, generator=generator, device=dev)
+    no_scales = [None] * shape.batch
+    return _GemmOperands(list(a), [t.t() for t in b_t], no_scales, no_scales, None)
+
+
+# ── choosing a kernel, and checking that it runs ───────────────────────
+class LowPrecisionGemmUnsupported(Exception):
+    """Raised when this GPU or PyTorch build cannot run the requested format; the message says why."""
+
+
+class _GemmKernel(NamedTuple):
+    """A PyTorch function that multiplies one low-precision A by B with their scales, and its name for logs."""
+    api: str
+    run: Callable
+
+    def __call__(self, a, b, scale_a, scale_b) -> torch.Tensor:
+        return self.run(a, b, scale_a, scale_b)
+
+
+class _LowPrecisionBackend(NamedTuple):
+    """The kernel and input element types that worked on this GPU."""
+    kernel: _GemmKernel
+    element_dtypes: Tuple[Any, Any]
+
+
+def _scaled_mm_enums():
+    """Return the ScalingType and SwizzleType enums of torch.nn.functional.scaled_mm, or None if this build lacks them."""
+    functional = torch.nn.functional
+    scaling_type = getattr(functional, "ScalingType", None) or getattr(functional, "_ScalingType", None)
+    swizzle_type = getattr(functional, "SwizzleType", None) or getattr(functional, "_SwizzleType", None)
+    if not hasattr(functional, "scaled_mm") or scaling_type is None or swizzle_type is None:
+        return None
+    return scaling_type, swizzle_type
+
+
+def _public_scaled_mm_kernel(scaling: str) -> Optional[_GemmKernel]:
+    """torch.nn.functional.scaled_mm set up for this scaling mode, or None if this build cannot do it."""
+    enums = _scaled_mm_enums()
+    if enums is None:
+        return None
+    scaling_type, swizzle_type = enums
+    recipe_a, recipe_b = (getattr(scaling_type, name, None) for name in _SCALING_RECIPES[scaling])
+    swizzled = scaling in _SWIZZLED_SCALINGS and _block_scales_swizzled()
+    swizzle = getattr(swizzle_type, "SWIZZLE_32_4_4" if swizzled else "NO_SWIZZLE", None)
+    if recipe_a is None or recipe_b is None or swizzle is None:
+        return None
+    scaled_mm = torch.nn.functional.scaled_mm
+
+    def run(a, b, scale_a, scale_b):
+        return scaled_mm(a, b, scale_a, recipe_a, scale_b, recipe_b, swizzle_a=swizzle, swizzle_b=swizzle,
+                         output_dtype=torch.bfloat16)
+    return _GemmKernel("torch.nn.functional.scaled_mm", run)
+
+
+def _legacy_scaled_mm_kernel(precision: str, scaling: str) -> Optional[_GemmKernel]:
+    """The older torch._scaled_mm, or None if it is missing or does not support this format and scaling."""
+    if scaling not in _LEGACY_SCALED_MM_SCALINGS.get(precision, ()) or not hasattr(torch, "_scaled_mm"):
+        return None
+
+    def run(a, b, scale_a, scale_b):
+        return torch._scaled_mm(a, b, scale_a, scale_b, out_dtype=torch.bfloat16)
+    return _GemmKernel("torch._scaled_mm", run)
+
+
+def _int8_kernel() -> Optional[_GemmKernel]:
+    if not hasattr(torch, "_int_mm"):
+        return None
+    return _GemmKernel("torch._int_mm", lambda a, b, scale_a, scale_b: torch._int_mm(a, b))
+
+
+def _kernel_candidates(precision: str, scaling: Optional[str]) -> List[_GemmKernel]:
+    """List the kernels to try, best first: torch.nn.functional.scaled_mm, then the older torch._scaled_mm
+    (torch._int_mm only, for INT8)."""
+    if precision == "int8":
+        candidates = [_int8_kernel()]
+    else:
+        candidates = [_public_scaled_mm_kernel(scaling), _legacy_scaled_mm_kernel(precision, scaling)]
+    return [kernel for kernel in candidates if kernel is not None]
+
+
+def _element_dtype_candidates(precision: str) -> List[Tuple[Any, Any]]:
+    """List the (A, B) element types to try. On ROCm, FP8 formats also try the fnuz types some AMD GPUs use."""
+    names = [_ELEMENT_DTYPE_NAMES[precision]]
+    if torch.version.hip and precision in _FP8_FORMATS:
+        names.append(tuple(_FNUZ_DTYPE_NAMES[name] for name in names[0]))
+    pairs = [tuple(getattr(torch, name, None) for name in pair) for pair in names]
+    return [pair for pair in pairs if None not in pair]
+
+
+def _one_line(error: Exception, limit: int = 200) -> str:
+    text = " ".join(str(error).split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+# Errors that mean a kernel cannot run this format here.
+_PROBE_ERRORS = (RuntimeError, NotImplementedError, TypeError, ValueError, AttributeError)
+_OUT_OF_MEMORY = getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError)   # a RuntimeError, so caught first
+
+
+def _probe_low_precision_backend(dev: torch.device, precision: str, scaling: str) -> _LowPrecisionBackend:
+    """Find a kernel and element types that work on this GPU by running a small test GEMM with each.
+
+    Returns the first combination that works. If none does, raises LowPrecisionGemmUnsupported
+    with every error.
+    """
+    label = gemm_dtype_label(precision, scaling)
+    mode = gemm_scaling_mode(precision, scaling)
+    kernels = _kernel_candidates(precision, mode)
+    if not kernels:
+        raise LowPrecisionGemmUnsupported(f"this PyTorch build has no API for {label}")
+    dtype_pairs = _element_dtype_candidates(precision)
+    if not dtype_pairs:
+        raise LowPrecisionGemmUnsupported(
+            f"this PyTorch build has no {' / '.join(sorted(set(_ELEMENT_DTYPE_NAMES[precision])))} dtype")
+    side = LOW_PRECISION_PROBE_SIDE
+    errors = []
+    for dtypes in dtype_pairs:
+        for kernel in kernels:
+            try:
+                ops = _build_low_precision_operands(precision, mode, dtypes, _GemmShape(1, side, side, side), dev)
+                kernel(ops.a[0], ops.b[0], ops.scale_a[0], ops.scale_b[0])
+                if dev.type == "cuda":
+                    torch.cuda.synchronize(dev)
+                return _LowPrecisionBackend(kernel, dtypes)
+            except _OUT_OF_MEMORY:
+                raise                       # out of memory is a real failure, not a sign the format is unsupported
+            except _PROBE_ERRORS as e:
+                errors.append(f"{kernel.api}: {_one_line(e)}")
+    _raise_if_device_faulty(dev)
+    raise LowPrecisionGemmUnsupported(f"{label} is not supported on this device ({'; '.join(errors)})")
+
+
+def _raise_if_device_faulty(dev: torch.device) -> None:
+    """Run a plain bfloat16 matmul, which raises if the GPU itself is not working.
+
+    Called after every kernel failed. Those failures mean "unsupported" only if this simple multiply still works.
+    """
+    side = LOW_PRECISION_PROBE_SIDE
+    x = torch.ones((side, side), device=dev, dtype=torch.bfloat16)
+    x @ x
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+
+
+# Result of the support check per (device, format, scaling mode): the working backend, or the
+# reason the format is unsupported.
+_LOW_PRECISION_PROBE_CACHE: Dict[Tuple[str, str, Optional[str]], Any] = {}
+
+
+def _low_precision_backend(dev: torch.device, precision: str, scaling: str) -> _LowPrecisionBackend:
+    """Return the working backend for this format on dev, running the support check only once per process.
+
+    Raises LowPrecisionGemmUnsupported if the format cannot run here.
+    """
+    if dev.type != "cuda":
+        raise LowPrecisionGemmUnsupported("requires a CUDA or ROCm GPU")
+    key = (str(dev), precision, gemm_scaling_mode(precision, scaling))
+    if key not in _LOW_PRECISION_PROBE_CACHE:
+        try:
+            _LOW_PRECISION_PROBE_CACHE[key] = _probe_low_precision_backend(dev, precision, scaling)
+        except LowPrecisionGemmUnsupported as e:
+            _LOW_PRECISION_PROBE_CACHE[key] = e
+    cached = _LOW_PRECISION_PROBE_CACHE[key]
+    if isinstance(cached, LowPrecisionGemmUnsupported):
+        raise LowPrecisionGemmUnsupported(str(cached))
+    return cached
+
+
+# ── the benchmark ──────────────────────────────────────────────────────
+# On some ROCm versions, MXFP8 / MXFP4 GEMMs can give wrong results or hang unless K is a multiple of 128.
+ROCM_MX_K_MULTIPLE = 128
+
+
+def rocm_mx_k(precision: str, k: int) -> int:
+    """Return the K to run with: on ROCm, MXFP8 and MXFP4 round K up to a multiple of 128; otherwise K is unchanged."""
+    if torch.version.hip and precision in ("mxfp8", "mxfp4"):
+        return _round_up(k, ROCM_MX_K_MULTIPLE)
+    return k
+
+
+def adjusted_gemm_k(a, log, tag: str) -> int:
+    """Return a.k adjusted by rocm_mx_k, and log a warning if it had to be rounded up."""
+    k = rocm_mx_k(a.precision_gemm, a.k)
+    if k != a.k:
+        log.warning(f"{tag} K={a.k} rounded up to K={k}: on some ROCm versions, {a.precision_gemm} can give wrong "
+                    f"results or hang unless K is a multiple of {ROCM_MX_K_MULTIPLE}")
+    return k
+
+
+def low_precision_gemm_test(a, dev, log, tel, tel_thread, prn):
+    """Run the Batched GEMM benchmark in a low-precision format (FP8, MX, NVFP4 or INT8).
+
+    Returns the performance summary, a SKIPPED record if this GPU or PyTorch build cannot run
+    the format, or None if the run failed.
+    """
+    tag = _gemm_log_tag(dev, tel_thread)
+    precision, scaling = a.precision_gemm, _gemm_scaling_arg(a)
+    k = adjusted_gemm_k(a, log, tag)        # usually already done when the settings were applied
+    if k != a.k:
+        a = argparse.Namespace(**{**vars(a), "k": k})
+    try:
+        backend = _ready_low_precision_backend(dev, precision, scaling, _gemm_shape(a))
+    except LowPrecisionGemmUnsupported as e:
+        label = gemm_dtype_label(precision, scaling)
+        log.warning(f"{tag} SKIPPED ({label}): {e}")
+        return skipped_benchmark("Batched GEMM", label, LOW_PRECISION_GEMM_FORMATS[precision].unit, str(e))
+    except Exception as e:                  # the GPU itself failed during the support check: a failure, not a skip
+        return _gemm_failed(log, tag, e)
+    try:
+        return _run_low_precision_gemm(a, dev, log, tel, tel_thread, prn, backend)
+    except Exception as e:
+        return _gemm_failed(log, tag, e)
+
+
+def _gemm_failed(log, tag: str, error: Exception) -> None:
+    import traceback
+    log.error(f"{tag} Failed: {error}")
+    log.error(f"{tag} Traceback: {traceback.format_exc()}")
+    return None
+
+
+def _gemm_log_tag(dev, tel_thread) -> str:
+    return f"[{device_label(dev, tel_thread.get_latest().get('device_id', '?'))} Batched GEMM]"
+
+
+def _gemm_scaling_arg(a) -> str:
+    return getattr(a, 'gemm_scaling', DEFAULT_GEMM_SCALING)
+
+
+def _gemm_seed_arg(a) -> int:
+    return getattr(a, 'gemm_seed', DEFAULT_GEMM_SEED)
+
+
+def _gemm_shape(a) -> _GemmShape:
+    return _GemmShape(a.batch_count_gemm, a.m, a.n, a.k)
+
+
+def _ready_low_precision_backend(dev, precision: str, scaling: str, shape: _GemmShape) -> _LowPrecisionBackend:
+    """Check the shape, then return a working backend; raises LowPrecisionGemmUnsupported if either fails."""
+    problem = low_precision_shape_problem(precision, scaling, shape.m, shape.n, shape.k)
+    if problem:
+        raise LowPrecisionGemmUnsupported(problem)
+    return _low_precision_backend(dev, precision, scaling)
+
+
+def _gemm_element0(kernel: _GemmKernel, ops: _GemmOperands) -> torch.Tensor:
+    return kernel(ops.a[0], ops.b[0], ops.scale_a[0], ops.scale_b[0])
+
+
+def _gemm_batch(kernel: _GemmKernel, ops: _GemmOperands) -> None:
+    for a, b, scale_a, scale_b in zip(ops.a, ops.b, ops.scale_a, ops.scale_b):
+        kernel(a, b, scale_a, scale_b)
+
+
+class _TimedWork(NamedTuple):
+    """What the timed loop runs, and how to report it."""
+    run_once: Callable[[], None]
+    operations: int        # operations per call of run_once
+    dtype_label: str
+    metric: str            # rate name in --verbose output: gflops or gops
+    log_tag: str
+
+
+def _run_low_precision_gemm(a, dev, log, tel, tel_thread, prn, backend: _LowPrecisionBackend):
+    """Build the inputs, warm up, time the batch, check the result, and return the summary."""
+    precision, scaling, seed = a.precision_gemm, _gemm_scaling_arg(a), _gemm_seed_arg(a)
+    fmt = LOW_PRECISION_GEMM_FORMATS[precision]
+    label = gemm_dtype_label(precision, scaling)
+    shape, tag = _gemm_shape(a), _gemm_log_tag(dev, tel_thread)
+    log.info(f"{tag} Allocating {label} operands ({shape.batch}x{shape.m}x{shape.k} + "
+             f"{shape.batch}x{shape.k}x{shape.n}, seed {seed}) for {backend.kernel.api}...")
+    note = _launch_bound_note(shape.m, shape.n, shape.k)
+    if note:
+        log.info(f"{tag} Note: {note}")
+    ops = _build_low_precision_operands(precision, gemm_scaling_mode(precision, scaling),
+                                        backend.element_dtypes, shape, dev, seed)
+    log.info(f"{tag} Warmup ({a.warmup} iterations)...")
+    for _ in range(a.warmup):
+        _gemm_batch(backend.kernel, ops)
+    first = _gemm_element0(backend.kernel, ops).clone()
+    work = _TimedWork(run_once=lambda: _gemm_batch(backend.kernel, ops),
+                      operations=2 * shape.batch * shape.m * shape.n * shape.k, dtype_label=label,
+                      metric="gops" if fmt.unit == "GOP/s" else "gflops", log_tag=tag)
+    vals, runtime_s = _timed_gemm_loop(a, dev, log, tel_thread, prn, work)
+    correctness = _low_precision_correctness(precision, ops, first, _gemm_element0(backend.kernel, ops), dev)
+    _log_correctness(log, tag, label, correctness)
+    if hasattr(tel, 'check_thermal_warnings'):
+        tel.check_thermal_warnings(log, a.temp_warn_C, a.temp_critical_C, a.power_warn_pct)
+    params = _low_precision_params(precision, scaling, seed, shape, backend, correctness)
+    baselines = getattr(a, '_hardware_baselines', None)
+    return _log_summary("Batched GEMM", vals, fmt.unit, log, tel, dev, params, baselines, verbose=a.verbose,
+                        skip_telemetry=a.skip_telemetry_first_n, tel_thread=tel_thread, runtime_s=runtime_s)
+
+
+def _timed_gemm_loop(a, dev, log, tel_thread, prn, work: _TimedWork) -> Tuple[List[float], float]:
+    """Run the timed iterations and return (rates, runtime in seconds).
+
+    The stopping rules and progress lines match the standard GEMM path. That path keeps its own
+    copy of this loop so its behavior is exactly as before.
+    """
+    tag = work.log_tag
+    log.info(f"{tag} Starting timed iterations...")
+    tel_thread.set_active(True)
+    vals = []
+    start_time = time.perf_counter()
+    i = 0
+    max_iters = a.max_iterations if a.max_iterations else a.inner_loop_batched_gemm
+    try:
+        while i < max_iters and should_continue_iterations(a, i, vals, start_time):
+            tel_thread.mark_iteration_start(i)
+            with Timer(dev) as t:
+                work.run_once()
+            tel_thread.mark_iteration_end(i)
+            vals.append(gflops(work.operations, t.elapsed))
+            if a.verbose:
+                prn.emit(i, "gemm", work.dtype_label, work.metric, vals[-1], tel_thread.get_iteration_telemetry(i))
+            elif a.duration and (i + 1) % 10 == 0:
+                log.info(f"{tag} Progress: {i+1} iterations, {time.perf_counter() - start_time:.1f}s elapsed")
+            elif not a.duration and (i + 1) % max(1, a.inner_loop_batched_gemm // 4) == 0:
+                log.info(f"{tag} Progress: {i+1}/{a.inner_loop_batched_gemm} iterations")
+            i += 1
+    finally:
+        tel_thread.set_active(False)
+    return vals, time.perf_counter() - start_time
+
+
+def _low_precision_correctness(precision: str, ops: _GemmOperands, first: torch.Tensor, last: torch.Tensor,
+                               dev: torch.device) -> Dict[str, Any]:
+    """Check batch element 0's result: it must not change during the run, and must match a reference."""
+    repeatable = _bitwise_equal(first, last)
+    check = _reference_check(precision, ops, first, dev)
+    return {
+        "repeatable": repeatable,
+        "checksum": _tensor_checksum(first),
+        "kernel_rel_err": check.rel_err,
+        "bad_values": check.bad_values,
+        "checked_values": check.checked_values,
+        "reference": check.kind,
+        "failures": _correctness_verdict(repeatable, check.kind, check.bad_values),
+    }
+
+
+class _ReferenceCheck(NamedTuple):
+    """The outcome of comparing a result with its reference."""
+    kind: str                         # "fp32", "exact" (INT8), "none", or "skipped: <reason>"
+    rel_err: Optional[float] = None   # error of the whole result relative to its size; logged, not judged
+    bad_values: Optional[int] = None  # values outside tolerance (FP32) or not exactly equal (INT8); decides pass/fail
+    checked_values: Optional[int] = None
+
+
+def _reference_atol_factor(k: int) -> float:
+    """Return the summing allowance for this K, as a share of the size of the summed terms.
+
+    It is REFERENCE_ATOL_FACTOR up to K = REFERENCE_ATOL_FULL_K, then shrinks with the square root of K.
+    """
+    return REFERENCE_ATOL_FACTOR * min(1.0, (REFERENCE_ATOL_FULL_K / k) ** 0.5)
+
+
+def _reference_check(precision: str, ops: _GemmOperands, out: torch.Tensor, dev: torch.device) -> _ReferenceCheck:
+    """Compare batch element 0's result with a reference, value by value.
+
+    Float formats are checked against the same multiply done in FP32, INT8 against the exact
+    answer. The check is "none" if the inputs cannot be decoded, and skipped if the GPU does
+    not have enough free memory for it.
+    """
+    if precision == "int8":
+        return _exact_int8_reference(ops, out, dev)
+    if ops.decode_scales is None:
+        return _ReferenceCheck("none")
+    fmt = LOW_PRECISION_GEMM_FORMATS[precision]
+    m, n = out.shape[0], out.shape[1]
+    k = ops.b[0].shape[0] * (2 if fmt.element_bytes < 1 else 1)   # FP4 packs two values per byte along K
+    staging = 4 * (m * k + k * n) if fmt.element_bytes < 1 else 0   # extra temporary memory to decode FP4
+    shortfall = _memory_shortfall(dev, 4 * (m * k + k * n + 4 * m * n) + m * n + staging)
+    if shortfall:
+        return _ReferenceCheck(f"skipped: {shortfall}")
+    decoded_a, decoded_b = ops.dequantized()
+    with _highest_matmul_precision():
+        expected = decoded_a @ decoded_b
+        magnitude = decoded_a.abs_() @ decoded_b.abs_()     # same multiply on absolute values: how large the summed terms are
+    rel_err = _relative_frobenius_error(out, expected)
+    error = out.float().sub_(expected).abs_()
+    tolerance = expected.abs_().mul_(REFERENCE_RTOL).add_(magnitude, alpha=_reference_atol_factor(k))
+    bad = int((~(error <= tolerance)).sum())                 # written this way so NaN and Inf count as bad
+    return _ReferenceCheck("fp32", rel_err, bad, out.numel())
+
+
+def _exact_int8_reference(ops: _GemmOperands, out: torch.Tensor, dev: torch.device) -> _ReferenceCheck:
+    """Compare every value with the exact answer, computed in float64 a block of rows at a time.
+
+    float64 gives the exact answer here because the inputs are small integers.
+    """
+    m, n = out.shape
+    k = ops.b[0].shape[0]
+    rows = min(INT8_REFERENCE_CHUNK_ROWS, m)
+    shortfall = _memory_shortfall(dev, 8 * (rows * k + k * n + 2 * rows * n))
+    if shortfall:
+        return _ReferenceCheck(f"skipped: {shortfall}")
+    b = ops.b[0].double()
+    bad, diff_sq, ref_sq = 0, 0.0, 0.0
+    for start in range(0, m, rows):
+        expected = ops.a[0][start:start + rows].double() @ b
+        diff = out[start:start + rows].double() - expected
+        bad += int((diff != 0).sum())
+        diff_sq += float(diff.square().sum())
+        ref_sq += float(expected.square().sum())
+    rel_err = (diff_sq / ref_sq) ** 0.5 if ref_sq > 0 else diff_sq ** 0.5
+    return _ReferenceCheck("exact", rel_err, bad, out.numel())
+
+
+def _reference_detail(correctness: Dict[str, Any]) -> str:
+    """Format the comparison details for the log, e.g. ", 0 of 67,108,864 values outside tolerance,
+    rel err 1.66e-03"; empty if nothing was compared."""
+    parts = []
+    if correctness.get("bad_values") is not None:
+        verdict = "differ from the exact reference" if correctness.get("reference") == "exact" else "outside tolerance"
+        parts.append(f"{correctness['bad_values']:,} of {correctness['checked_values']:,} values {verdict}")
+    if correctness.get("kernel_rel_err") is not None:
+        parts.append(f"rel err {correctness['kernel_rel_err']:.2e}")
+    return "".join(f", {part}" for part in parts)
+
+
+def _log_correctness(log, tag: str, label: str, correctness: Dict[str, Any]) -> None:
+    detail = _reference_detail(correctness)
+    if correctness["failures"]:
+        log.error(f"{tag} CORRECTNESS FAIL ({label}): {'; '.join(correctness['failures'])} "
+                  f"(reference {correctness['reference']}{detail})")
+        return
+    log.info(f"{tag} Correctness: repeatable, checksum {correctness['checksum']}, "
+             f"reference {correctness['reference']}{detail}")
+
+
+def _dtype_name(dtype) -> str:
+    return str(dtype).split(".")[-1]
+
+
+def _low_precision_params(precision: str, scaling: str, seed: int, shape: _GemmShape, backend: _LowPrecisionBackend,
+                          correctness: Dict[str, Any]) -> Dict[str, Any]:
+    flops = 2 * shape.batch * shape.m * shape.n * shape.k
+    bytes_per_iter = low_precision_gemm_bytes(precision, scaling, shape.batch, shape.m, shape.n, shape.k)
+    dtype_a, dtype_b = backend.element_dtypes
+    return {
+        'dtype': gemm_dtype_label(precision, scaling),
+        'batch': shape.batch, 'm': shape.m, 'n': shape.n, 'k': shape.k,
+        'tf32': False,
+        'format': precision,
+        'scaling': gemm_scaling_mode(precision, scaling),
+        'seed': seed,
+        'method': "single" if shape.batch == 1 else "loop",
+        'api': backend.kernel.api,
+        'element_dtypes': f"{_dtype_name(dtype_a)} x {_dtype_name(dtype_b)}",
+        'flops_per_iter': flops,
+        'bytes_per_iter': bytes_per_iter,
+        'arithmetic_intensity': flops / bytes_per_iter,
+        'result_checksum': correctness["checksum"],
+        'correctness': correctness,
+    }
 
 
 # ───────────────────────────────────────────────────────────────────────
@@ -4688,7 +5938,7 @@ def fft_test(a, dev, log, tel, tel_thread, prn):
         except (RuntimeError, NotImplementedError, TypeError) as e:
             reason = " ".join(str(e).split())
             log.warning(f"[{dev_lbl} 3-D FFT] dtype {dtype_str} not supported for FFT on this device: {reason}; skipping")
-            return None
+            return skipped_benchmark("3D FFT", dtype_str, "GFLOP/s", f"dtype not supported for FFT on this device: {reason}")
 
         log.info(f"[{dev_lbl} FFT] Allocating tensors ({B}x{NX}x{NY}x{NZ})...")
         x = random_operand((B, NX, NY, NZ), dtype, dev)
@@ -4992,7 +6242,8 @@ def schrodinger_equation(a, dev, log, tel, tel_thread, prn):
             reason = " ".join(str(e).split())
             log.warning(f"[{dev_lbl} Schrödinger Equation] dtype {dtype_str} not supported for complex wave-function "
                         f"arithmetic on this device: {reason}; skipping")
-            return None
+            return skipped_benchmark("Schrödinger Equation", dtype_str, "iter/s",
+                                     f"dtype not supported for complex arithmetic on this device: {reason}")
         log.info(f"[{dev_lbl} Schrödinger Equation] Using complex dtype {complex_dtype_str} for wave function")
 
         log.info(f"[{dev_lbl} Schrödinger] Allocating grid ({N} points)...")
@@ -5374,6 +6625,72 @@ def _apply_melt_config(args, bench_config):
                                              default=getattr(args, attr_name)))
 
 
+# Settings a YAML batched_gemm entry may change; they are saved before the entry runs and restored after.
+_GEMM_CONFIG_ATTRS = ('precision_gemm', 'gemm_scaling', 'gemm_seed', 'batch_count_gemm', 'm', 'n', 'k',
+                      'batched_gemm_TF32_mode', 'inner_loop_batched_gemm')
+
+
+def _gemm_config_values(bench_config, args) -> Dict[str, Any]:
+    """Return the settings a YAML batched_gemm entry asks for, keyed by args attribute name.
+
+    Precision, scaling and TF32 mode come only from the entry; if it leaves them out they are
+    float32, TensorWise and off. Seed, sizes and iteration count fall back to the command line.
+    """
+    return {
+        'precision_gemm': _config_get(bench_config, 'precision', 'precision_gemm', default='float32'),
+        'gemm_scaling': _config_get(bench_config, 'scaling', 'gemm_scaling', default=DEFAULT_GEMM_SCALING),
+        'gemm_seed': _config_get(bench_config, 'seed', 'gemm_seed', default=_gemm_seed_arg(args)),
+        'batch_count_gemm': _config_get(bench_config, 'batch_count', 'batch_count_gemm', default=args.batch_count_gemm),
+        'm': _config_get(bench_config, 'm', default=args.m),
+        'n': _config_get(bench_config, 'n', default=args.n),
+        'k': _config_get(bench_config, 'k', default=args.k),
+        'batched_gemm_TF32_mode': _config_get(bench_config, 'tf32_mode', 'batched_gemm_TF32_mode', default=False),
+        'inner_loop_batched_gemm': _config_get(bench_config, 'inner_loop', 'inner_loop_batched_gemm',
+                                               default=args.inner_loop_batched_gemm),
+    }
+
+
+def _apply_gemm_config(args, bench_config):
+    for attr_name, value in _gemm_config_values(bench_config, args).items():
+        setattr(args, attr_name, value)
+
+
+def _gemm_settings_problem(settings) -> Optional[str]:
+    """Return the first problem with the GEMM settings, or None.
+
+    Checks precision, scaling, TF32 mode, seed and matrix shape. The shape is not checked
+    under --stress-test, which picks its own sizes.
+    """
+    problem = gemm_option_problem(settings.precision_gemm, settings.gemm_scaling,
+                                  bool(settings.batched_gemm_TF32_mode))
+    if problem is None:
+        problem = gemm_seed_problem(_gemm_seed_arg(settings))
+    if problem is None and not settings.stress_test:
+        problem = low_precision_shape_problem(settings.precision_gemm, settings.gemm_scaling,
+                                              settings.m, settings.n, settings.k)
+    return problem
+
+
+def _gemm_config_problem(bench_config, args) -> Optional[str]:
+    settings = argparse.Namespace(**_gemm_config_values(bench_config, args), stress_test=args.stress_test)
+    return _gemm_settings_problem(settings)
+
+
+def _validate_gemm_args(parser, args) -> None:
+    """Stop with a usage error if the GEMM options do not work together, before any GPU work starts."""
+    problem = _gemm_settings_problem(args)
+    if problem:
+        parser.error(problem)
+
+
+def _gemm_dry_run_line(args) -> str:
+    bytes_per_elem = DTYPE_BYTES.get(args.precision_gemm, 4)
+    batch, m, n, k = args.batch_count_gemm, args.m, args.n, args.k
+    tensor_mb = (batch * m * k + batch * k * n) * bytes_per_elem / 1024**2
+    label = gemm_dtype_label(args.precision_gemm, args.gemm_scaling)
+    return f"  - Batched GEMM: {batch}x{m}x{n}x{k} ({label}) ~{tensor_mb:.1f}MB"
+
+
 @functools.lru_cache(maxsize=None)
 def _reference_parser():
     """A parser built once, used only to introspect flag definitions and defaults."""
@@ -5535,6 +6852,11 @@ def apply_config_to_args(args, config):
         if bench_name not in valid_benchmark_names:
             print(f"WARNING: Config benchmark #{idx+1} has invalid name '{bench_name}'. Valid names: {', '.join(sorted(valid_benchmark_names))}")
             print(f"         This benchmark will be skipped during execution.")
+        elif bench_name == 'batched_gemm':
+            problem = _gemm_config_problem(bench_config, args)
+            if problem:
+                print(f"Error: Config benchmark #{idx+1} (batched_gemm): {problem}")
+                sys.exit(1)
         
         benchmark_list.append(bench_config)
     
@@ -5561,9 +6883,18 @@ def apply_config_to_args(args, config):
     return args
 
 
+class _HelpFormatter(argparse.ArgumentDefaultsHelpFormatter):
+    """Help formatter that adds "(default: X)" only when the help text does not already mention a default."""
+
+    def _get_help_string(self, action):
+        if action.help and "default" in action.help.lower():
+            return action.help
+        return super()._get_help_string(action)
+
+
 def build_parser():
-    p = argparse.ArgumentParser("TORCH-HAMMER", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    precision_choices = ["bfloat16", "float16", "float32", "float64", "complex64", "complex128"]
+    p = argparse.ArgumentParser("TORCH-HAMMER", formatter_class=_HelpFormatter)
+    precision_choices = list(STANDARD_PRECISIONS)
     # global
     p.add_argument("--banner", action="store_true", help="Show ASCII banner at startup")
     # Easter egg: --forge is a hidden flag (not shown in help) for animated banner
@@ -5588,7 +6919,7 @@ def build_parser():
     p.add_argument("--all-gpus", action="store_true", help="Run on all available GPUs")
     p.add_argument("--gpu-list", type=str, help="Comma-separated GPU indices (e.g., '0,2,3')")
     p.add_argument("--cpu-affinity", action="store_true", default=True, help="Enable NUMA-aware CPU binding (default: enabled)")
-    p.add_argument("--no-cpu-affinity", action="store_false", dest="cpu_affinity", help="Disable NUMA-aware CPU binding")
+    p.add_argument("--no-cpu-affinity", action="store_false", dest="cpu_affinity", help="Disable NUMA-aware CPU binding (binding is on by default)")
     p.add_argument("--no-cpu-interleave", action="store_false", dest="cpu_interleave",
                    help="CPU runs: don't interleave memory across the run's NUMA nodes (default: interleave)")
     p.add_argument("--cpu-gpu-map", type=str, help="Manual CPU-GPU mapping (e.g., '0:0-15,1:16-31')")
@@ -5611,7 +6942,8 @@ def build_parser():
     p.add_argument("--temp-critical-C", type=float, default=95.0, help="Temperature critical threshold in Celsius (default: 95)")
     p.add_argument("--power-warn-pct", type=float, default=98.0, help="Power limit warning threshold in percent (default: 98)")
     p.add_argument("--outlier-threshold-pct", type=float, default=15.0, help="Multi-GPU outlier detection threshold in percent (default: 15)")
-    p.add_argument("--efficiency-warn-pct", type=float, default=70.0, help="Hardware efficiency warning threshold in percent (default: 70)")
+    p.add_argument("--efficiency-warn-pct", type=float, default=70.0,
+                   help="Hardware efficiency threshold in percent: a result below it is FAIL in the summary (default: 70)")
     p.add_argument("--baseline-file", type=str, help="Load hardware baselines from JSON/YAML file (optional)")
     p.add_argument("--no-validation", action="store_true", help="Disable hardware performance validation")
     
@@ -5622,7 +6954,16 @@ def build_parser():
     p.add_argument("--n", type=int, default=512)
     p.add_argument("--k", type=int, default=512)
     p.add_argument("--inner-loop-batched-gemm", type=int, default=10)
-    p.add_argument("--precision-gemm", default="float32", choices=precision_choices)
+    p.add_argument("--precision-gemm", default="float32", choices=list(GEMM_PRECISION_CHOICES),
+                   help="GEMM data type; float8_e4m3fn, float8_e5m2, mxfp8, mxfp4, nvfp4 and int8 need a CUDA or ROCm GPU, "
+                        "and a format this GPU or PyTorch build cannot run is reported as SKIPPED")
+    p.add_argument("--gemm-scaling", default=DEFAULT_GEMM_SCALING, choices=GEMM_SCALING_CHOICES,
+                   help="Scaling mode for float8_e4m3fn / float8_e5m2 GEMMs (mxfp8 and mxfp4 always use "
+                        "BlockWise1x32, nvfp4 BlockWise1x16)")
+    p.add_argument("--gemm-seed", type=int, default=DEFAULT_GEMM_SEED, metavar="N",
+                   help=f"Random seed for the float8_e4m3fn, float8_e5m2, mxfp8, mxfp4, nvfp4 and int8 GEMM "
+                        f"inputs; every GPU uses it, so their results can be "
+                        f"compared. 0 <= N < 2**64")
     p.add_argument("--batched-gemm-TF32-mode", action="store_true")
     # convolution
     p.add_argument("--convolution", action="store_true")
@@ -5968,14 +7309,15 @@ def run_single_gpu(args, gpu_index: int, log=None):
         if hasattr(args, '_cpu_distribution') and gpu_index in args._cpu_distribution:
             cpus = args._cpu_distribution[gpu_index]
             numa_node = get_gpu_numa_node(gpu_index)
-            set_cpu_affinity(cpus, quiet=True)
-            log.info(f"CPU affinity: NUMA{numa_node} → pinned to {format_cpu_list(cpus)}")
+            if set_cpu_affinity(cpus, quiet=True):
+                log.info(f"CPU affinity: NUMA{numa_node} → pinned to {format_cpu_list(cpus)}")
         else:
             # Fallback to old behavior (bind all NUMA CPUs)
             numa_node = get_gpu_numa_node(gpu_index)
             cpus = get_numa_cpus(numa_node)
-            if cpus:
-                set_cpu_affinity(cpus, quiet=True)
+            if _STARTUP_CPU_AFFINITY:
+                cpus = [c for c in cpus if c in _STARTUP_CPU_AFFINITY]
+            if cpus and set_cpu_affinity(cpus, quiet=True):
                 log.info(f"CPU affinity: NUMA{numa_node} → pinned to {format_cpu_list(cpus)}")
     
     prn = VerbosePrinter(log, tel.schema(), gpu_index)
@@ -6057,6 +7399,8 @@ def run_single_gpu(args, gpu_index: int, log=None):
             apply_stress_params(args, "sparse", available_mb, log)
         if args.melt:
             apply_stress_params(args, "melt", available_mb, log)
+    if args.batched_gemm:
+        args.k = adjusted_gemm_k(args, log, f"[{dev_label} GEMM CONFIG]")
     
     # Dry-run mode: show configuration and exit
     if args.dry_run:
@@ -6071,8 +7415,7 @@ def run_single_gpu(args, gpu_index: int, log=None):
         if args.melt:
             selected.append(_melt_dry_run_line(args))
         if args.batched_gemm:
-            tensor_mb = (args.batch_count_gemm * args.m * args.k + args.batch_count_gemm * args.k * args.n) * 4 / 1024**2
-            selected.append(f"  - Batched GEMM: {args.batch_count_gemm}x{args.m}x{args.n}x{args.k} ({args.precision_gemm}) ~{tensor_mb:.1f}MB")
+            selected.append(_gemm_dry_run_line(args))
         if args.convolution:
             tensor_mb = args.batch_count_convolution * args.in_channels * args.height * args.width * 4 / 1024**2
             selected.append(f"  - Convolution: {args.batch_count_convolution}x{args.in_channels}x{args.height}x{args.width} ~{tensor_mb:.1f}MB")
@@ -6107,6 +7450,7 @@ def run_single_gpu(args, gpu_index: int, log=None):
         return
 
     benchmark_results = []
+    skipped_results = []
     
     # ── compact-mode helpers (closure over tel_data, args, gpu_index) ──
     _compact = getattr(args, 'compact', False)
@@ -6121,9 +7465,9 @@ def run_single_gpu(args, gpu_index: int, log=None):
         _csv_output_path = _start_csv_output(args.csv_output, args.verbose)
 
     def _maybe_emit_compact(perf):
-        """If --compact / --csv-output, emit a CSV row for the just-finished benchmark."""
+        """With --compact or --csv-output, write a CSV row for the benchmark that just finished (not for a skip)."""
         nonlocal _compact_header_needed
-        if perf is None or not (_compact or _csv_output_path):
+        if perf is None or is_skipped(perf) or not (_compact or _csv_output_path):
             return
         import socket
         hostname = tel_data.get('hostname') or socket.gethostname().split('.', 1)[0]
@@ -6141,8 +7485,7 @@ def run_single_gpu(args, gpu_index: int, log=None):
     _syslog_enabled = getattr(args, 'syslog', False)
     _syslog_reporter = None
     _dmesg_writer = None
-    _sl_bench_passed = 0
-    _sl_bench_failed = 0
+    _sl_counts = {"passed": 0, "failed": 0, "skipped": 0}
     if _syslog_enabled:
         # In multi-GPU mode the parent stashes a shared run_id on args;
         # in single-GPU mode we let SyslogReporter auto-generate one.
@@ -6165,19 +7508,33 @@ def run_single_gpu(args, gpu_index: int, log=None):
 
     def _maybe_emit_syslog(perf):
         """If --syslog, emit a KV entry for the just-finished benchmark."""
-        nonlocal _sl_bench_passed, _sl_bench_failed
         if not _syslog_reporter:
             return
+        _sl_counts[_syslog_tally_key(perf)] += 1
         if perf is None:
-            _sl_bench_failed += 1
             return
-        _sl_bench_passed += 1
-        row = _build_syslog_row(perf, tel_data, gpu_index,
-                                verbose=args.verbose,
-                                run_id=_syslog_reporter.run_id)
-        line = _syslog_reporter.bench_result(row)
+        if is_skipped(perf):
+            line = _syslog_reporter.bench_skip(
+                _build_syslog_skip_row(perf, tel_data, gpu_index, run_id=_syslog_reporter.run_id))
+        else:
+            row = _build_syslog_row(perf, tel_data, gpu_index,
+                                    verbose=args.verbose,
+                                    run_id=_syslog_reporter.run_id)
+            line = _syslog_reporter.bench_result(row)
         if _dmesg_writer:
             _dmesg_writer.write(line)
+
+    def _record(perf):
+        """Report a finished benchmark to CSV and syslog, and keep its result or skip record.
+
+        perf is the result, a SKIPPED record, or None if the benchmark failed.
+        """
+        _maybe_emit_compact(perf)
+        _maybe_emit_syslog(perf)
+        if is_skipped(perf):
+            skipped_results.append(perf)
+        elif perf:
+            benchmark_results.append(perf)
 
     # Repeat loop for running benchmark suite multiple times
     for repeat_num in range(1, args.repeats + 1):
@@ -6247,31 +7604,19 @@ def run_single_gpu(args, gpu_index: int, log=None):
                     if dev.type == "cuda":
                         torch.cuda.empty_cache()
                         torch.cuda.synchronize()
-                    
-                    if perf:
-                        benchmark_results.append(perf)
                 
                 elif bench_name == 'batched_gemm':
-                    original_values['precision_gemm'] = args.precision_gemm
-                    original_values['batch_count_gemm'] = args.batch_count_gemm
-                    original_values['m'] = args.m
-                    original_values['n'] = args.n
-                    original_values['k'] = args.k
-                    original_values['batched_gemm_TF32_mode'] = args.batched_gemm_TF32_mode
-                    original_values['inner_loop_batched_gemm'] = args.inner_loop_batched_gemm
-                    
-                    args.precision_gemm = _config_get(bench_config, 'precision', 'precision_gemm', default='float32')
-                    args.batch_count_gemm = _config_get(bench_config, 'batch_count', 'batch_count_gemm', default=args.batch_count_gemm)
-                    args.m = _config_get(bench_config, 'm', default=args.m)
-                    args.n = _config_get(bench_config, 'n', default=args.n)
-                    args.k = _config_get(bench_config, 'k', default=args.k)
-                    args.batched_gemm_TF32_mode = _config_get(bench_config, 'tf32_mode', 'batched_gemm_TF32_mode', default=False)
-                    args.inner_loop_batched_gemm = _config_get(bench_config, 'inner_loop', 'inner_loop_batched_gemm', default=args.inner_loop_batched_gemm)
+                    for attr_name in _GEMM_CONFIG_ATTRS:
+                        original_values[attr_name] = getattr(args, attr_name)
+                    _apply_gemm_config(args, bench_config)
                     if args.stress_test:
                         apply_stress_params(args, "gemm", available_mb, log)
+                    args.k = adjusted_gemm_k(args, log, f"[{dev_label} GEMM CONFIG]")
                     
                     # DEBUG: Log parameters being used
-                    log.info(f"[GPU{gpu_index} GEMM CONFIG] B={args.batch_count_gemm}, M={args.m}, N={args.n}, K={args.k}, dtype={args.precision_gemm}, iters={args.inner_loop_batched_gemm}")
+                    log.info(f"[GPU{gpu_index} GEMM CONFIG] B={args.batch_count_gemm}, M={args.m}, N={args.n}, "
+                             f"K={args.k}, dtype={gemm_dtype_label(args.precision_gemm, args.gemm_scaling)}, "
+                             f"iters={args.inner_loop_batched_gemm}")
                     
                     # Reset telemetry stats before benchmark for per-benchmark isolation
                     tel.reset_stats()
@@ -6281,9 +7626,6 @@ def run_single_gpu(args, gpu_index: int, log=None):
                     if dev.type == "cuda":
                         torch.cuda.empty_cache()
                         torch.cuda.synchronize()
-                    
-                    if perf:
-                        benchmark_results.append(perf)
                 
                 elif bench_name == 'convolution':
                     original_values['precision_convolution'] = args.precision_convolution
@@ -6314,9 +7656,6 @@ def run_single_gpu(args, gpu_index: int, log=None):
                     if dev.type == "cuda":
                         torch.cuda.empty_cache()
                         torch.cuda.synchronize()
-                    
-                    if perf:
-                        benchmark_results.append(perf)
                 
                 elif bench_name == 'fft':
                     original_values['precision_fft'] = args.precision_fft
@@ -6343,9 +7682,6 @@ def run_single_gpu(args, gpu_index: int, log=None):
                     if dev.type == "cuda":
                         torch.cuda.empty_cache()
                         torch.cuda.synchronize()
-                    
-                    if perf:
-                        benchmark_results.append(perf)
                 
                 elif bench_name == 'einsum':
                     original_values['precision_einsum'] = args.precision_einsum
@@ -6372,9 +7708,6 @@ def run_single_gpu(args, gpu_index: int, log=None):
                     if dev.type == "cuda":
                         torch.cuda.empty_cache()
                         torch.cuda.synchronize()
-                    
-                    if perf:
-                        benchmark_results.append(perf)
                 
                 elif bench_name == 'memory_traffic':
                     original_values['precision_memory'] = args.precision_memory
@@ -6399,9 +7732,6 @@ def run_single_gpu(args, gpu_index: int, log=None):
                     if dev.type == "cuda":
                         torch.cuda.empty_cache()
                         torch.cuda.synchronize()
-                    
-                    if perf:
-                        benchmark_results.append(perf)
                 
                 elif bench_name == 'heat_equation':
                     original_values['precision_heat'] = getattr(args, 'precision_heat', 'float64')
@@ -6428,9 +7758,6 @@ def run_single_gpu(args, gpu_index: int, log=None):
                     if dev.type == "cuda":
                         torch.cuda.empty_cache()
                         torch.cuda.synchronize()
-                    
-                    if perf:
-                        benchmark_results.append(perf)
                 
                 elif bench_name == 'schrodinger':
                     original_values['precision_schrodinger'] = getattr(args, 'precision_schrodinger', 'complex128')
@@ -6453,9 +7780,6 @@ def run_single_gpu(args, gpu_index: int, log=None):
                     if dev.type == "cuda":
                         torch.cuda.empty_cache()
                         torch.cuda.synchronize()
-                    
-                    if perf:
-                        benchmark_results.append(perf)
                 
                 elif bench_name == 'atomic_contention':
                     original_values['precision_atomic'] = getattr(args, 'precision_atomic', 'float32')
@@ -6480,9 +7804,6 @@ def run_single_gpu(args, gpu_index: int, log=None):
                     if dev.type == "cuda":
                         torch.cuda.empty_cache()
                         torch.cuda.synchronize()
-                    
-                    if perf:
-                        benchmark_results.append(perf)
                 
                 elif bench_name == 'sparse_mm':
                     original_values['precision_sparse'] = getattr(args, 'precision_sparse', 'float32')
@@ -6509,18 +7830,14 @@ def run_single_gpu(args, gpu_index: int, log=None):
                     if dev.type == "cuda":
                         torch.cuda.empty_cache()
                         torch.cuda.synchronize()
-                    
-                    if perf:
-                        benchmark_results.append(perf)
                 
                 else:
                     # Unknown benchmark name in config file
                     log.warning(f"Unknown benchmark name '{bench_name}' in config file (benchmark #{idx+1}). Valid names: batched_gemm, convolution, fft, einsum, memory_traffic, heat_equation, schrodinger, atomic_contention, sparse_mm, melt")
                     continue
                 
-                # Emit compact CSV row (if --compact) before restoring params
-                _maybe_emit_compact(perf)
-                _maybe_emit_syslog(perf)
+                # Report and keep the outcome before restoring the original settings
+                _record(perf)
                 
                 # Restore original values after each benchmark
                 for key, value in original_values.items():
@@ -6536,66 +7853,46 @@ def run_single_gpu(args, gpu_index: int, log=None):
             if args.melt:
                 tel.reset_stats()  # Per-benchmark telemetry isolation
                 perf = melt_test(args, dev, log, tel, tel_thread, prn)
-                _maybe_emit_compact(perf)
-                _maybe_emit_syslog(perf)
-                benchmark_results.append(perf) if perf else None
+                _record(perf)
                 if args.melt_only:
                     log.info("--melt-only: skipping all other selected benchmarks")
                     continue
             if args.batched_gemm:
                 tel.reset_stats()  # Per-benchmark telemetry isolation
                 perf = batched_gemm_test(args, dev, log, tel, tel_thread, prn)
-                _maybe_emit_compact(perf)
-                _maybe_emit_syslog(perf)
-                benchmark_results.append(perf) if perf else None
+                _record(perf)
             if args.convolution:
                 tel.reset_stats()  # Per-benchmark telemetry isolation
                 perf = convolution_test(args, dev, log, tel, tel_thread, prn)
-                _maybe_emit_compact(perf)
-                _maybe_emit_syslog(perf)
-                benchmark_results.append(perf) if perf else None
+                _record(perf)
             if args.fft:
                 tel.reset_stats()  # Per-benchmark telemetry isolation
                 perf = fft_test(args, dev, log, tel, tel_thread, prn)
-                _maybe_emit_compact(perf)
-                _maybe_emit_syslog(perf)
-                benchmark_results.append(perf) if perf else None
+                _record(perf)
             if args.einsum:
                 tel.reset_stats()  # Per-benchmark telemetry isolation
                 perf = einsum_test(args, dev, log, tel, tel_thread, prn)
-                _maybe_emit_compact(perf)
-                _maybe_emit_syslog(perf)
-                benchmark_results.append(perf) if perf else None
+                _record(perf)
             if args.memory_traffic:
                 tel.reset_stats()  # Per-benchmark telemetry isolation
                 perf = memory_traffic_test(args, dev, log, tel, tel_thread, prn)
-                _maybe_emit_compact(perf)
-                _maybe_emit_syslog(perf)
-                benchmark_results.append(perf) if perf else None
+                _record(perf)
             if args.heat_equation:
                 tel.reset_stats()  # Per-benchmark telemetry isolation
                 perf = laplacian_heat_equation(args, dev, log, tel, tel_thread, prn)
-                _maybe_emit_compact(perf)
-                _maybe_emit_syslog(perf)
-                benchmark_results.append(perf) if perf else None
+                _record(perf)
             if args.schrodinger:
                 tel.reset_stats()  # Per-benchmark telemetry isolation
                 perf = schrodinger_equation(args, dev, log, tel, tel_thread, prn)
-                _maybe_emit_compact(perf)
-                _maybe_emit_syslog(perf)
-                benchmark_results.append(perf) if perf else None
+                _record(perf)
             if args.atomic_contention:
                 tel.reset_stats()  # Per-benchmark telemetry isolation
                 perf = atomic_contention_test(args, dev, log, tel, tel_thread, prn)
-                _maybe_emit_compact(perf)
-                _maybe_emit_syslog(perf)
-                benchmark_results.append(perf) if perf else None
+                _record(perf)
             if args.sparse_mm:
                 tel.reset_stats()  # Per-benchmark telemetry isolation
                 perf = sparse_mm_test(args, dev, log, tel, tel_thread, prn)
-                _maybe_emit_compact(perf)
-                _maybe_emit_syslog(perf)
-                benchmark_results.append(perf) if perf else None
+                _record(perf)
     
     # End of repeat loop
 
@@ -6640,7 +7937,8 @@ def run_single_gpu(args, gpu_index: int, log=None):
     # Emit RUN_END to syslog/dmesg and tear down
     if _syslog_reporter:
         elapsed = time.perf_counter() - _sl_run_start_time
-        end_msg = _syslog_reporter.run_end(_sl_bench_passed, _sl_bench_failed, elapsed)
+        end_msg = _syslog_reporter.run_end(_sl_counts["passed"], _sl_counts["failed"], elapsed,
+                                           skipped=_sl_counts["skipped"])
         if _dmesg_writer:
             _dmesg_writer.write(end_msg)
             _dmesg_writer.close()
@@ -6656,8 +7954,10 @@ def run_single_gpu(args, gpu_index: int, log=None):
         'final_telemetry': tel_data,
         'telemetry_stats': tel_stats,
         'benchmarks': benchmark_results,
-        'syslog_passed': _sl_bench_passed,
-        'syslog_failed': _sl_bench_failed,
+        'skipped': skipped_results,
+        'syslog_passed': _sl_counts["passed"],
+        'syslog_failed': _sl_counts["failed"],
+        'syslog_skipped': _sl_counts["skipped"],
     }
 
 
@@ -6680,8 +7980,7 @@ def _run_gpu_worker(args, gpu_idx, result_file):
             with open(result_file, 'wb') as f:
                 pickle.dump(result, f)
             
-            benchmarks = result.get('benchmarks', [])
-            if not benchmarks:
+            if not result.get('benchmarks') and not result.get('skipped'):
                 sys.stderr.write(f"GPU {gpu_idx}: All benchmarks failed\n")
                 sys.exit(1)
         else:
@@ -6741,6 +8040,7 @@ def main():
                 print(f"  - {bench.get('name')} ({bench.get('precision', 'default')})")
         sys.exit(0)
     
+    _validate_gemm_args(_parser, args)
     log = init_logging(args)
     _validate_melt_args(_parser, args, log)   # after the config is applied and logging is up
 
@@ -6773,6 +8073,11 @@ def main():
         # Compact summary of CPU distribution
         dist_summary = ", ".join(f"GPU{g}→{format_cpu_list(c)}" for g, c in sorted(cpu_distribution.items()))
         log.info(f"CPU distribution: {dist_summary}")
+        benchmark_cpus = {c[0] for c in cpu_distribution.values() if c}
+        if _STARTUP_CPU_AFFINITY and len(benchmark_cpus) < len(gpu_indices):
+            log.warning(f"Only {len(_STARTUP_CPU_AFFINITY)} CPUs allowed ({format_cpu_list(sorted(_STARTUP_CPU_AFFINITY))}), "
+                        f"so {len(gpu_indices)} GPUs share CPU(s) {format_cpu_list(sorted(benchmark_cpus))}. "
+                        f"Request more CPUs (e.g. Slurm: srun -c {2 * len(gpu_indices)} or --exclusive)")
     
     # Run on each GPU
     results = []
@@ -6799,6 +8104,9 @@ def main():
                     numa_nodes = sorted(set(get_gpu_numa_node(g) for g in gpu_indices))
                     if numa_nodes:
                         first_numa_cpus = get_numa_cpus(numa_nodes[0])
+                        if _STARTUP_CPU_AFFINITY:
+                            first_numa_cpus = ([c for c in first_numa_cpus if c in _STARTUP_CPU_AFFINITY]
+                                               or sorted(_STARTUP_CPU_AFFINITY))
                         if first_numa_cpus:
                             parent_core = first_numa_cpus[-1]  # Last core
                         else:
@@ -6806,8 +8114,7 @@ def main():
                     else:
                         parent_core = None
                 
-                if parent_core is not None:
-                    set_cpu_affinity([parent_core])
+                if parent_core is not None and set_cpu_affinity([parent_core], quiet=True):
                     log.info(f"Parent process pinned to CPU {parent_core}")
             except Exception as e:
                 log.warning(f"Could not pin parent process: {e}")
@@ -6903,13 +8210,18 @@ def main():
         
         # Sort by GPU index
         results = sorted(results, key=lambda x: x['gpu_index'])
+        # GPUs of the same model given the same inputs must produce identical low-precision GEMM
+        # results; flag any GPU that differs.
+        annotate_cross_gpu_checksums(results)
         
         # Emit parent-level RUN_END for multi-GPU syslog framing
         if _mg_syslog_reporter:
-            mg_passed = sum(r.get('syslog_passed', 0) for r in results)
-            mg_failed = sum(r.get('syslog_failed', 0) for r in results)
+            cross_gpu_failed = cross_gpu_only_failures(results)   # the per-GPU workers counted these as passed
+            mg_passed = sum(r.get('syslog_passed', 0) for r in results) - cross_gpu_failed
+            mg_failed = sum(r.get('syslog_failed', 0) for r in results) + cross_gpu_failed
+            mg_skipped = sum(r.get('syslog_skipped', 0) for r in results)
             mg_elapsed = time.perf_counter() - _mg_start_time
-            end_msg = _mg_syslog_reporter.run_end(mg_passed, mg_failed, mg_elapsed)
+            end_msg = _mg_syslog_reporter.run_end(mg_passed, mg_failed, mg_elapsed, skipped=mg_skipped)
             if _mg_dmesg_writer:
                 _mg_dmesg_writer.write(end_msg)
                 _mg_dmesg_writer.close()
@@ -6939,7 +8251,7 @@ def main():
                     # Find if this exact benchmark config already exists
                     found = False
                     for entry in all_benchmarks:
-                        if entry['name'] == bench_name and entry['params'] == params:
+                        if entry['name'] == bench_name and _comparable_params(entry['params']) == _comparable_params(params):
                             # Same benchmark, add this GPU's results
                             entry['gpus'][result['gpu_index']] = bench
                             found = True
@@ -7106,16 +8418,12 @@ def main():
                 log.info(f"{'-'*4}+{'-'*14}+{'-'*15}+{'-'*12}+{'-'*11}+{'-'*8}+{'-'*20}")
 
                 for r in results_list:
-                    perf_str = f"{r['performance']:.1f} {group['unit']}"
-                    power_str = f"{r['power_avg']:.0f}W" if r['power_avg'] > 0 else "N/A"
-                    temp_str = f"{r['temp_max']:.0f}C" if r['temp_max'] > 0 else "N/A"
-
-                    log.info(f"{r['gpu']:<4} | {r['serial']:<12} | {perf_str:<13} | {power_str:<10} | {temp_str:<9} | {r['status']:<6} | {r['notes']}")
+                    log.info(_format_summary_table_row(r, group['unit']))
 
                 # Aggregate stats if multi-GPU
                 unique_gpus = len(set(r['gpu'] for r in results_list))
-                if unique_gpus > 1:
-                    values = [r['performance'] for r in results_list]
+                values = [r['performance'] for r in results_list if r['performance'] is not None]
+                if unique_gpus > 1 and values:
                     aggregate = sum(values)
                     cv = (statistics.stdev(values) / statistics.mean(values) * 100.0) if len(values) > 1 else 0.0
                     log.info("")
@@ -7126,10 +8434,10 @@ def main():
 
         log.info("")
         log.info("="*80)
-        melt_closing = _multi_gpu_melt_closing_line(results)
-        if melt_closing:
-            log.info(melt_closing)
-            log.info("="*80)
+        for closing in (_multi_gpu_melt_closing_line(results), _multi_gpu_correctness_closing_line(results)):
+            if closing:
+                log.info(closing)
+                log.info("="*80)
     
     # Export the summary CSV on single- and multi-GPU runs alike
     if args.summary_csv and results:
@@ -7140,6 +8448,17 @@ def main():
     # Export JSON if requested
     if args.json_output and results:
         export_json_results(results, args, log)
+
+    if all_benchmarks_skipped(results):
+        log.warning("Every selected benchmark was SKIPPED on every device; nothing was measured")
+    exit_code = run_exit_code(results)
+    if exit_code:
+        log.error(f"Correctness check failed on {_gpus_with_wrong_results(results)}; exiting with code {exit_code}")
+        sys.exit(exit_code)
+
+
+def _skip_json(skip: dict) -> dict:
+    return {"name": skip['name'], "dtype": skip['params']['dtype'], "unit": skip['unit'], "reason": skip['reason']}
 
 
 def export_json_results(results, args, log):
@@ -7182,6 +8501,7 @@ def export_json_results(results, args, log):
                 "model": result['model'],
                 "serial": result['serial'],
                 "benchmarks": [],
+                "skipped": [_skip_json(skip) for skip in result.get('skipped', [])],
                 "final_telemetry": result['final_telemetry'],
                 "telemetry_stats": result['telemetry_stats']
             }

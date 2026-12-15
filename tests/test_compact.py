@@ -691,3 +691,154 @@ class TestCompactMeltRow:
         assert list(row.keys()) == th._compact_csv_columns(verbose)
         assert row["benchmark"] == "Melt"
         assert row["mean"] == "48000.0000"
+
+
+# ──────────────────────────────────────────────────────────────
+# 14. SKIPPED benchmarks and correctness failures in the summary / JSON
+# ──────────────────────────────────────────────────────────────
+def _skip(th, dtype="mxfp4", reason="requires a CUDA or ROCm GPU"):
+    return th.skipped_benchmark("Batched GEMM", dtype, "GFLOP/s", reason)
+
+
+class TestSkippedRecords:
+
+    def test_skip_record_shape(self, th):
+        record = _skip(th)
+        assert th.is_skipped(record)
+        assert record["name"] == "Batched GEMM"
+        assert record["params"]["dtype"] == "mxfp4"
+        assert record["reason"] == "requires a CUDA or ROCm GPU"
+
+    def test_perf_and_none_are_not_skips(self, th):
+        assert not th.is_skipped(None)
+        assert not th.is_skipped(_fake_perf())
+
+    def test_summary_rows_show_skipped_with_reason(self, th):
+        result = _fake_result()
+        result["skipped"] = [_skip(th)]
+        rows = th._build_summary_rows([result], 70.0)
+        assert list(rows[1].keys()) == SUMMARY_FIELDNAMES
+        assert (rows[1]["dtype"], rows[1]["status"], rows[1]["notes"]) == (
+            "mxfp4", "SKIPPED", "requires a CUDA or ROCm GPU")
+        assert rows[1]["performance"] is None and rows[1]["power_avg_W"] is None
+
+    def test_skipped_rows_follow_completed_rows_and_group_across_gpus(self, th):
+        gpu0, gpu1 = _fake_result(0, "S0"), _fake_result(1, "S1")
+        gpu0["skipped"] = [_skip(th)]
+        gpu1["skipped"] = [_skip(th)]
+        rows = th._build_summary_rows([gpu0, gpu1], 70.0)
+        assert [(r["dtype"], r["gpu"], r["status"]) for r in rows] == [
+            ("float32", 0, "PASS"), ("float32", 1, "PASS"),
+            ("mxfp4", 0, "SKIPPED"), ("mxfp4", 1, "SKIPPED"),
+        ]
+        assert rows[1]["notes"] == "Fastest" or rows[0]["notes"] == "Fastest"
+
+    def test_summary_csv_writes_blank_performance_for_skips(self, th, tmp_path):
+        result = _fake_result()
+        result["skipped"] = [_skip(th)]
+        written = th._write_summary_csv(th._build_summary_rows([result], 70.0), str(tmp_path / "s.csv"), MagicMock())
+        with open(written, newline="") as fh:
+            parsed = list(csv.DictReader(fh))
+        assert parsed[1]["status"] == "SKIPPED" and parsed[1]["performance"] == ""
+
+    def test_table_row_formats_skips(self, th):
+        line = th._format_summary_table_row(
+            {"gpu": 0, "serial": "S0", "performance": None, "power_avg": None, "temp_max": None,
+             "status": "SKIPPED", "notes": "requires a CUDA or ROCm GPU"}, "GFLOP/s")
+        assert "N/A" in line and "SKIPPED" in line and "requires a CUDA or ROCm GPU" in line
+
+    def test_table_row_formats_results_as_before(self, th):
+        line = th._format_summary_table_row(
+            {"gpu": 1, "serial": "S1", "performance": 123.45, "power_avg": 300.0, "temp_max": 70.0,
+             "status": "PASS", "notes": ""}, "GFLOP/s")
+        assert line == f"{1:<4} | {'S1':<12} | {'123.5 GFLOP/s':<13} | {'300W':<10} | {'70C':<9} | {'PASS':<6} | "
+
+
+class TestCorrectnessStatus:
+
+    def _bench(self, failures, throttled=False):
+        perf = _fake_perf(params={"dtype": "float8_e4m3fn/TensorWise",
+                                  "correctness": {"repeatable": not failures, "failures": failures}})
+        perf["telemetry"] = {"throttled": throttled}
+        return perf
+
+    def test_correctness_failure_is_fail_with_reason(self, th):
+        assert th._summary_status(self._bench(["Result changed during run"]), {}, 70.0) == (
+            "FAIL", "Result changed during run")
+
+    def test_correctness_and_throttle_notes_combine(self, th):
+        assert th._summary_status(self._bench(["Wrong result vs FP32 reference"], throttled=True), {}, 70.0) == (
+            "FAIL", "Wrong result vs FP32 reference; Throttled")
+
+    def test_clean_correctness_keeps_existing_status(self, th):
+        assert th._summary_status(self._bench([]), {}, 70.0) == ("PASS", "")
+
+    def test_throttle_detected_by_telemetry_fails_the_summary(self, th):
+        """_log_summary puts the throttle flag at the top of the result; the summary status must see it."""
+        import torch
+        tel = TestLogSummaryIterationsRuntime()._make_tel()
+        tel.throttle_detected, tel.throttle_count = True, 5
+        tel.hw_slowdown_count, tel.sw_slowdown_count, tel.power_limit_count = 5, 0, 0
+        tel_thread = TestLogSummaryIterationsRuntime()._make_tel_thread()
+        log = logging.getLogger("test_throttle_status")
+        log.setLevel(logging.WARNING)
+        perf = th._log_summary("TestBench", [100.0, 101.0], "GFLOP/s", log, tel, torch.device("cpu"),
+                               tel_thread=tel_thread, verbose=False)
+        assert perf["throttled"] is True
+        assert th._summary_status(perf, {}, 70.0) == ("FAIL", "Throttled")
+
+    def test_failing_gpu_is_never_marked_fastest(self, th):
+        gpu0, gpu1 = _fake_result(0, "S0", mean=100.0), _fake_result(1, "S1", mean=200.0)
+        gpu1["benchmarks"][0]["params"]["correctness"] = {"failures": ["Differs from GPU 0"]}
+        rows = th._build_summary_rows([gpu0, gpu1], 70.0)
+        assert [(r["status"], r["notes"]) for r in rows] == [("PASS", ""), ("FAIL", "Differs from GPU 0")]
+
+    def test_closing_line_reports_correctness_failure(self, th):
+        bench = self._bench(["Result changed during run"])
+        line = th._run_closing_line("GPU0", [bench])
+        assert line.startswith("[FAIL]") and "Result changed during run" in line and "GPU0" in line
+
+    def test_multi_gpu_closing_line_names_failing_gpus(self, th):
+        gpu0, gpu1 = _fake_result(0), _fake_result(1)
+        gpu1["benchmarks"][0]["params"]["correctness"] = {"failures": ["Differs from GPU 0"]}
+        line = th._multi_gpu_correctness_closing_line([gpu0, gpu1])
+        assert line.startswith("[FAIL]") and "GPU 1" in line and "GPU 0," not in line
+
+    def test_multi_gpu_closing_line_none_when_clean(self, th):
+        assert th._multi_gpu_correctness_closing_line([_fake_result(0)]) is None
+
+
+class TestJsonSkipped:
+
+    def test_skips_go_to_a_separate_list(self, th, tmp_path, monkeypatch):
+        import json
+        import types
+        monkeypatch.setattr(th, "_unique_output_path", lambda p: tmp_path / "r.json")
+        args = types.SimpleNamespace(json_output="r.json", config=None, duration=None, min_iterations=10,
+                                     max_iterations=None, warmup=1, verbose=False)
+        result = _fake_result()
+        result.update(model="M", final_telemetry={}, skipped=[_skip(th)])
+        th.export_json_results([result], args, logging.getLogger("t"))
+        gpu = json.loads((tmp_path / "r.json").read_text())["gpus"][0]
+        assert [b["params"]["dtype"] for b in gpu["benchmarks"]] == ["float32"]
+        assert gpu["skipped"] == [{"name": "Batched GEMM", "dtype": "mxfp4", "unit": "GFLOP/s",
+                                   "reason": "requires a CUDA or ROCm GPU"}]
+
+    def test_no_skips_gives_empty_list(self, th, tmp_path, monkeypatch):
+        import json
+        import types
+        monkeypatch.setattr(th, "_unique_output_path", lambda p: tmp_path / "r.json")
+        args = types.SimpleNamespace(json_output="r.json", config=None, duration=None, min_iterations=10,
+                                     max_iterations=None, warmup=1, verbose=False)
+        result = _fake_result()
+        result.update(model="M", final_telemetry={})
+        th.export_json_results([result], args, logging.getLogger("t"))
+        assert json.loads((tmp_path / "r.json").read_text())["gpus"][0]["skipped"] == []
+
+
+class TestComparableParams:
+
+    def test_correctness_fields_do_not_split_multi_gpu_groups(self, th):
+        a = {"dtype": "mxfp8", "m": 1, "result_checksum": "aa", "correctness": {"checksum": "aa"}}
+        b = {"dtype": "mxfp8", "m": 1, "result_checksum": "bb", "correctness": {"checksum": "bb"}}
+        assert th._comparable_params(a) == th._comparable_params(b) == {"dtype": "mxfp8", "m": 1}

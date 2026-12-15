@@ -40,16 +40,17 @@ When building Torch Hammer, I was inspired by my undergraduate work in quantum c
 4. [Quick Start](#quick-start)  
 5. [Command-line Reference](#command-line-reference)  
 6. [Melt Mode (TIM Settling)](#melt-mode-tim-settling)  
-7. [YAML Configuration](#yaml-configuration)  
-8. [Verbose-Mode](#Verbose)  
-9. [Compact Mode](#compact-mode)  
-10. [Syslog Mode](#syslog-mode)  
-11. [Telemetry Back-ends](#telemetry-back-ends)  
-12. [Reporting](#reporting)  
-13. [Examples](#examples)  
-14. [Contributing](#contributing)  
-15. [Project Governance](#project-governance)
-16. [License](#license)  
+7. [Low-Precision GEMM (FP8, FP4, INT8)](#low-precision-gemm-fp8-fp4-int8)  
+8. [YAML Configuration](#yaml-configuration)  
+9. [Verbose-Mode](#verbose)  
+10. [Compact Mode](#compact-mode)  
+11. [Syslog Mode](#syslog-mode)  
+12. [Telemetry Back-ends](#telemetry-back-ends)  
+13. [Reporting](#reporting)  
+14. [Examples](#examples)  
+15. [Contributing](#contributing)  
+16. [Project Governance](#project-governance)
+17. [License](#license)  
 
 ---
 
@@ -66,7 +67,7 @@ When building Torch Hammer, I was inspired by my undergraduate work in quantum c
   8. Atomic contention (L2 cache stress via scatter_add)
   9. Sparse matrix multiplication (SpMM)
 - **Melt mode (TIM settling)**: GEMM heat/cool cycling that settles the thermal interface of new or repaired GPU modules and reports SETTLED / NOT SETTLED per GPU. See [Melt Mode](#melt-mode-tim-settling).
-- **Precision choices**: `float16`, `bfloat16`, `float32`, `float64`, `complex64`, `complex128`.
+- **Precision choices**: `float16`, `bfloat16`, `float32`, `float64`, `complex64`, `complex128`. Batched GEMM can also run six low-precision formats (`float8_e4m3fn`, `float8_e5m2`, `mxfp8`, `mxfp4`, `nvfp4` and `int8`) on NVIDIA and AMD GPUs, and it checks that their results are correct. Which formats run depends on the GPU and the PyTorch build. See [Low-Precision GEMM](#low-precision-gemm-fp8-fp4-int8).
 - **Tensor Core support**: Optional TF32 mode on newer platforms.
 - **Live telemetry**
   - NVIDIA: power, temperature, utilization, clock, memory controller activity, memory utilization, GPU temperature, SM utilization
@@ -86,7 +87,7 @@ Torch Hammer has been validated on **50+ hardware configurations** spanning NVID
 
 | Vendor | Accelerator |
 |--------|-------------|
-| AMD | Instinct MI300A, Instinct MI250X |
+| AMD | Instinct MI355X, Instinct MI300A, Instinct MI250X |
 | NVIDIA | GB300, B300, B200, GH200, H100, A100 |
 
 ### NVIDIA GPUs
@@ -280,7 +281,7 @@ The most important switches are summarised below (defaults in _italics_).
 | `--temp-critical-C <float>` | Temperature critical threshold in °C (default: _95_). |
 | `--power-warn-pct <float>` | Power-limit warning threshold in % (default: _98_). |
 | `--outlier-threshold-pct <float>` | Multi-GPU outlier detection threshold in % (default: _15_). |
-| `--efficiency-warn-pct <float>` | Hardware efficiency warning threshold in % (default: _70_). |
+| `--efficiency-warn-pct <float>` | Efficiency threshold in % of the GPU's expected performance. A benchmark below it is `FAIL` in the summary (default: _70_). |
 | `--baseline-file <path>` | Load hardware baselines from JSON/YAML file for performance validation. |
 | `--no-validation` | Disable hardware performance validation. |
 | **Miscellaneous** | |
@@ -290,20 +291,22 @@ The most important switches are summarised below (defaults in _italics_).
 
 Each benchmark has its own `--precision-<test>` flag. The available data types vary by benchmark:
 
-| Benchmark | `float16` | `bfloat16` | `float32` | `float64` | `complex64` | `complex128` | Default |
-|-----------|:---------:|:----------:|:---------:|:---------:|:-----------:|:------------:|---------|
-| Batched GEMM | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | float32 |
-| Convolution | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | float32 |
-| FFT | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | float32 |
-| Einsum | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | float32 |
-| Memory Traffic | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | float32 |
-| Heat Equation | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | float32 |
-| Schrödinger | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | float32 |
-| **Atomic Contention** | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ | float32 |
-| **Sparse MM** | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ | float32 |
-| Melt (TIM settling) | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | float32 |
+| Benchmark | `float16` | `bfloat16` | `float32` | `float64` | `complex64` | `complex128` | FP8 / FP4 / INT8¹ | Default |
+|-----------|:---------:|:----------:|:---------:|:---------:|:-----------:|:------------:|:-----------------:|---------|
+| Batched GEMM | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | float32 |
+| Convolution | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | float32 |
+| FFT | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ | float32 |
+| Einsum | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | float32 |
+| Memory Traffic | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | float32 |
+| Heat Equation | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | float32 |
+| Schrödinger | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ | float32 |
+| **Atomic Contention** | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ | ❌ | float32 |
+| **Sparse MM** | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ | ❌ | float32 |
+| Melt (TIM settling) | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | float32 |
 
-> **Note:** FFT does not support `bfloat16` (`torch.fft.fftn` limitation). Atomic Contention and Sparse MM only support `float32` and `float64`. Melt supports the four real types only. Using TF32 mode (`--batched-gemm-TF32-mode`) forces `float32` regardless of `--precision-gemm`.
+> **Note:** FFT does not support `bfloat16` (`torch.fft.fftn` limitation). Schrödinger with `bfloat16` is reported as SKIPPED, because PyTorch has no complex `bfloat16` arithmetic on GPUs. Atomic Contention and Sparse MM only support `float32` and `float64`. Melt supports the four real types only. With one of the six standard types, TF32 mode (`--batched-gemm-TF32-mode`) forces `float32` whatever `--precision-gemm` says. With a low-precision format, TF32 mode is an error and the run does not start.
+>
+> ¹ `--precision-gemm` also accepts six low-precision formats: `float8_e4m3fn`, `float8_e5m2`, `mxfp8`, `mxfp4`, `nvfp4` and `int8`. They run only on NVIDIA and AMD GPUs, and not every GPU can run every format. FP8 needs a GPU with FP8 tensor cores. `mxfp8`, `mxfp4` and `nvfp4` need a newer GPU that supports block-scaled FP8 and FP4, and `mxfp4` also needs a recent PyTorch release (one that has `torch.nn.functional.scaled_mm`). If the GPU or the PyTorch build can't run a format, the benchmark is reported as SKIPPED with the reason. [Low-Precision GEMM](#low-precision-gemm-fp8-fp4-int8) explains the formats and lists which ones ran on the GPUs tested.
 
 ### Batched GEMM
 | Option | Description |
@@ -312,8 +315,10 @@ Each benchmark has its own `--precision-<test>` flag. The available data types v
 | `--batch-count-gemm <int>` | Batch size (default: 128). |
 | `--m / --n / --k <int>` | Matrix sizes M×K · K×N (default: 512 each). |
 | `--inner-loop-batched-gemm <int>` | Timed iterations (default: 10). |
-| `--precision-gemm <dtype>` | Data type (default: _float32_). See [Supported Precisions](#supported-precisions). |
-| `--batched-gemm-TF32-mode` | Allow TF32 (if hardware support exists). |
+| `--precision-gemm <dtype>` | Data type (default: _float32_). See [Supported Precisions](#supported-precisions) and [Low-Precision GEMM](#low-precision-gemm-fp8-fp4-int8). |
+| `--gemm-scaling <mode>` | How the FP8 formats (`float8_e4m3fn`, `float8_e5m2`) scale their inputs (default: _TensorWise_). `TensorWise` uses one scale factor per matrix, `RowWise` one per row of A and per column of B, and `BlockWise1x128` and `BlockWise128x128` one per block of values. The other formats have a fixed scaling and accept only the default: `mxfp8` and `mxfp4` always use `BlockWise1x32`, `nvfp4` uses `BlockWise1x16`, and `int8` is not scaled. |
+| `--gemm-seed <int>` | Seed for the random inputs of the low-precision formats, an integer from 0 to 2⁶⁴−1 (default: _1939_). Every GPU in the run uses the same seed, so their results can be compared. The standard precisions ignore it; their inputs are not seeded. |
+| `--batched-gemm-TF32-mode` | Allow TF32 (if hardware support exists). Not valid with the low-precision formats. |
 
 ### Convolution
 | Option | Description |
@@ -421,6 +426,16 @@ Melt is a conditioning step, not a benchmark. It runs before any selected benchm
 | `--melt-temp-window-s <float>` | Window over which the rate of temperature change is measured, in s (default: _300_). |
 | `--melt-temp-sibling-warn-c <float>` | Multi-GPU runs: temperature excess over sibling GPUs at equal power that triggers a warning, in °C; 0 disables the warning (default: _5_). |
 
+### Exit Codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | The run finished and no low-precision GEMM gave a wrong result. A benchmark that crashed is logged as an error and a SKIPPED one as a warning, but neither changes the exit code, even if every benchmark was skipped. A melt that did not settle does not change it either. |
+| `1` | Configuration error, such as a YAML file that cannot be loaded or an invalid `batched_gemm` entry in it, or an unhandled crash. |
+| `2` | Invalid command line. The argument parser reports it before any benchmark runs. |
+| `3` | A low-precision GEMM gave a wrong result on at least one GPU: the result changed during the run, did not match the reference, or differed from the other GPUs (see [Correctness checks](#correctness-checks)). Torch Hammer writes all its output (logs, CSV, JSON) before it exits. |
+
+
 ---
 
 ## Melt Mode (TIM Settling)
@@ -504,6 +519,146 @@ In multi-GPU runs, the tool compares each GPU's mean temperature over the final 
 
 **Reference**: Wazirzada and Warner, "20,000 GPUs Under the DGEMM Sea: Insights from NVIDIA GPU Performance Characterization", Cray User Group (CUG) 2026. Section 5 covers TIM settling.
 
+## Low-Precision GEMM (FP8, FP4, INT8)
+
+Recent GPUs have tensor cores that multiply 8-bit and 4-bit numbers much faster than 16-bit or 32-bit ones. `--precision-gemm` can run Batched GEMM in six of these low-precision formats. Torch Hammer measures how fast each one runs and also checks that the results are correct, so a low-precision run serves as a burn-in test as well as a benchmark.
+
+The six formats are:
+
+- `float8_e4m3fn` and `float8_e5m2`: the two 8-bit floating-point (FP8) formats defined by the Open Compute Project (OCP). E4M3 keeps more precision; E5M2 covers a wider range.
+- `mxfp8` and `mxfp4`: 8-bit and 4-bit formats from the OCP Microscaling (MX) specification, in which each block of 32 values shares one scale factor.
+- `nvfp4`: NVIDIA's 4-bit format, with one scale factor per 16 values.
+- `int8`: 8-bit integers, with 32-bit integer results.
+
+A *scale factor* is a multiplier stored alongside the data. It lets a format with very few bits represent values much larger or smaller than its own range. The table shows, for each format, the types of the two input matrices A and B, the type of their scale factors, how the scale factors are applied, and the unit the result is reported in. `bfloat16` and `float16` are not low-precision formats in this sense; they run on the standard path.
+
+| `--precision-gemm` | A × B elements | Scales | Scaling | Unit |
+|--------------------|----------------|--------|---------|------|
+| `float8_e4m3fn` | `float8_e4m3fn` × `float8_e4m3fn` | `float32` | `--gemm-scaling` | GFLOP/s |
+| `float8_e5m2` | `float8_e5m2` × `float8_e4m3fn` | `float32` | `--gemm-scaling` | GFLOP/s |
+| `mxfp8` | `float8_e4m3fn` × `float8_e4m3fn` | `float8_e8m0fnu`, one per 32 elements | `BlockWise1x32` | GFLOP/s |
+| `mxfp4` | `float4_e2m1fn_x2` × `float4_e2m1fn_x2` | `float8_e8m0fnu`, one per 32 elements | `BlockWise1x32` | GFLOP/s |
+| `nvfp4` | `float4_e2m1fn_x2` × `float4_e2m1fn_x2` | `float8_e4m3fn`, one per 16 elements | `BlockWise1x16` | GFLOP/s |
+| `int8` | `int8` × `int8` → `int32` | none | none | GOP/s |
+
+The floating-point formats return their results in `bfloat16`. `float8_e5m2` multiplies an E5M2 matrix by an E4M3 one, because PyTorch has no kernel that multiplies two E5M2 matrices. Some AMD GPUs use their own variants of the two FP8 types, `float8_e4m3fnuz` and `float8_e5m2fnuz`. On ROCm, if the GPU does not accept the standard FP8 types, Torch Hammer uses these variants instead. The JSON field `element_dtypes` records which types were used.
+
+The next table shows which formats ran on the GPUs we tested. Each combination marked "no" was reported as SKIPPED, with the reason. Other PyTorch builds may give different results.
+
+| Format | Hopper (GH200) | Blackwell (GB300) | AMD Instinct (MI355X) |
+|---|---|---|---|
+| `float8_e4m3fn` TensorWise, RowWise | yes | yes | yes |
+| `float8_e4m3fn` BlockWise1x128, BlockWise128x128 | yes | no | no |
+| `float8_e5m2` TensorWise | yes | yes | yes |
+| `float8_e5m2` RowWise | yes | yes | no |
+| `mxfp8`, `mxfp4` | no | yes | yes (K rounded up to a multiple of 128) |
+| `nvfp4` | no | yes | no |
+| `int8` | yes | yes | yes |
+
+```bash
+# FP8 with per-row scales
+./torch-hammer.py --batched-gemm --precision-gemm float8_e4m3fn --gemm-scaling RowWise --m 8192 --n 8192 --k 8192
+
+# Every format on every GPU, from a configuration file
+./torch-hammer.py --config config-examples/low-precision-gemm.yaml --summary-csv lp.csv --json-output lp.json
+```
+
+### How it works
+
+- **Its own code path.** The standard data types still run `torch.matmul`, unchanged. The low-precision formats use PyTorch's scaled matrix multiply (`torch.nn.functional.scaled_mm`) for FP8, MX and NVFP4, and `torch._int_mm` for INT8. On older PyTorch builds without the scaled matrix multiply, Torch Hammer falls back to `torch._scaled_mm` where that supports the format. The JSON field `api` records which call ran.
+- **One matrix pair at a time.** These calls don't take batches, so a batch is a loop over its matrices (`method: loop` in the JSON, or `single` when the batch count is 1). At the default 512 × 512 × 512, each multiply is small enough that launch overhead can dominate the timing, and the log says so. For a compute-bound measurement, use sizes of 8,192 or more.
+- **The inputs.** Every GPU in a run generates the same random inputs from a seed (`--gemm-seed`, default 1939), so results can be compared across GPUs and a run can be repeated exactly. Change the seed between burn-in runs to exercise different data. FP8 inputs are random values scaled as the chosen scaling mode requires; MX and NVFP4 inputs use scale factors of 1.0; INT8 uses small integers. The data is laid out the way each vendor's fast kernels expect.
+- **Matrix sizes.** N must be a multiple of 16 (128 for `BlockWise128x128`). K must be a multiple of 16 for FP8, 32 for `mxfp8`, `mxfp4` and `nvfp4`, and 128 for either BlockWise scaling. `int8` needs M above 16, and K and N multiples of 8. A size that breaks these rules is rejected at startup. On some ROCm versions, `mxfp8` and `mxfp4` can give wrong results or hang unless K is a multiple of 128, so on ROCm Torch Hammer rounds K up to the next multiple of 128 for these formats and logs a warning with both values. `--stress-test` picks sizes that are multiples of 128 and fill the GPU's memory.
+- **Formats a GPU can't run.** Before a format's first run, Torch Hammer tries one small multiply. If the GPU, the PyTorch build or the kernel can't run it, the benchmark is reported as SKIPPED with the reason, for example `requires a CUDA or ROCm GPU`.
+- **Counting work.** Each multiply counts as 2 × M × N × K operations. INT8 is reported in `GOP/s` (integer operations per second), which the HTML report shows as `TOP/s`.
+- **INT8 speed.** `torch._int_mm` uses whatever INT8 kernel the GPU vendor's library provides, so INT8 can be much slower than the GPU's other formats.
+
+### Correctness checks
+
+A faulty GPU can run at full speed and still return wrong numbers. Torch Hammer therefore checks the result of the first matrix multiply in each batch (batch element 0) in up to three ways. When a check fails, it adds a note to the result, shown below in code font.
+
+- **Repeatability.** Torch Hammer computes the result once before the timed loop and again after it. The two must be identical, bit for bit. Failure note: `Result changed during run`.
+- **Reference, floating-point formats.** Torch Hammer converts the inputs back to ordinary 32-bit numbers and repeats the multiply in full FP32 precision. Every output value must be within a small allowance of this reference (see [How close is close enough](#how-close-is-close-enough)). A value outside the allowance, or a NaN, fails. Failure note: `Wrong result vs FP32 reference`.
+- **Reference, INT8.** Integer arithmetic does not round, so every output value must equal the exact answer, which Torch Hammer computes in `float64`. Failure note: `Wrong result vs exact integer reference`.
+- **Across GPUs.** In a multi-GPU run, GPUs of the same model that ran the same test (format, scaling, seed, matrix size and method) must produce identical results. Torch Hammer compares a checksum of each GPU's result. If more than half of the GPUs agree, the others fail. If there is no such majority, every GPU fails. Failure note: `Differs from GPU <n>`.
+
+#### How close is close enough
+
+A healthy GPU does not match the FP32 reference exactly. Both round their numbers, just at different points. So each output value may differ from the reference by a small allowance, which has two parts:
+
+- **Output rounding.** The GPU stores each result in `bfloat16`, which keeps only two to three significant digits. The allowance covers one `bfloat16` rounding step, at most 0.78 % of the value.
+- **Rounding while summing.** Each output value is a sum of K products, and each addition can round a little. This part of the allowance is a small share of the products' total size: 2⁻¹¹ (about 0.05 %) for K up to 512. For larger K the share shrinks with the square root of K, because over long sums the rounding errors partly cancel out.
+
+For random inputs, a value fails when it differs from the reference by more than about:
+
+| K | Allowed difference, for a typical value |
+|---|---|
+| 64 | 1.1 % |
+| 256 | 1.4 % |
+| 512 or more | 1.7 % |
+
+Values close to zero get more room relative to their own size, because the summing allowance depends on the size of the products, not on the size of the result.
+
+The allowance comes from measurements. We ran the FP8 and MXFP8 formats with K from 16 to 16,384 and three seeds. On the NVIDIA GPUs measured, the largest error used less than a quarter of the allowance. The AMD GPUs tested also stayed within it.
+
+An error smaller than the allowance can't be told apart from normal rounding, so the reference check alone would miss it. The other two checks close that gap. They compare results bit for bit, so they catch an error of any size if it changes during the run or differs between GPUs. Only an error that every GPU makes the same way every time, such as a bug in a kernel or library, relies on the reference check alone.
+
+The reference check needs extra GPU memory. If there isn't enough free memory, Torch Hammer skips the reference check, records why in the JSON field `reference`, and still runs the other two checks.
+
+When a check fails:
+
+- The benchmark is `FAIL` in the summary table, the summary CSV and syslog. The notes give the failure reason first, before any throttling or efficiency note.
+- The last line of the run reads `[FAIL] Correctness: …` instead of `[OK] …`.
+- Torch Hammer exits with code `3` after writing all its output. See [Exit Codes](#exit-codes).
+
+Torch Hammer can compare GPUs only after all of them have finished. By then each GPU has already written its own `BENCH_RESULT` syslog entry and compact CSV row, so those two do not show a mismatch between GPUs. The summary table, the summary CSV, the JSON file, the `failed=` count in the final `RUN_END` syslog entry, and the exit code all include it.
+
+### SKIPPED benchmarks
+
+When a benchmark can't run on a device, for example because the GPU doesn't support a format, Torch Hammer reports it as SKIPPED instead of as a failure, and gives the reason. This applies to the low-precision formats, and also to data types that 3-D FFT and Schrödinger can't run on a device. Each output shows a skip as follows:
+
+- **Log**: one warning, for example `[CPU Batched GEMM] SKIPPED (mxfp4): requires a CUDA or ROCm GPU`.
+- **Summary table and `--summary-csv`**: a row with status `SKIPPED`, the reason in `notes`, and no performance numbers. The columns are the same as for other rows.
+- **Compact CSV and `--csv-output`**: no row. The log warning is the only record.
+- **JSON**: each GPU has a `skipped` list with the `name`, `dtype`, `unit` and `reason` of each skipped benchmark. The `benchmarks` list holds only the benchmarks that ran.
+- **Syslog**: a `BENCH_SKIP` entry at `LOG_NOTICE` priority. `RUN_END` counts it under `skipped=`, not `failed=`.
+
+### Output fields
+
+A low-precision result is labeled with its format name. For the two FP8 formats the label also names the scaling mode, because that changes which kernel runs: `float8_e4m3fn/TensorWise`, `float8_e5m2/RowWise`, `mxfp8`, `nvfp4`, `int8`. This label appears wherever a data type is shown: the summary, the CSV files, the JSON file, syslog and `--verbose` lines.
+
+In the JSON file, the `params` of a low-precision GEMM have these extra fields:
+
+| Field | Meaning |
+|-------|---------|
+| `format` | The `--precision-gemm` value. |
+| `scaling` | The scaling mode used (`null` for `int8`). |
+| `seed` | The seed the inputs were generated from. |
+| `method` | `loop` (one multiply per matrix in the batch), or `single` when the batch count is 1. |
+| `api` | The PyTorch function that ran the multiply. |
+| `element_dtypes` | The types of A and B, for example `float8_e5m2 x float8_e4m3fn`. |
+| `flops_per_iter` | Operations in one timed iteration: 2 × M × N × K for each matrix in the batch. |
+| `bytes_per_iter` | Bytes of inputs, scale factors and output in one iteration. An FP4 value counts as half a byte. |
+| `arithmetic_intensity` | `flops_per_iter` divided by `bytes_per_iter`. |
+| `result_checksum` | A fingerprint of batch element 0's result: the first 16 hex digits of its SHA-256 hash. |
+| `correctness` | The outcome of the correctness checks, shown below. |
+
+```json
+"correctness": {"repeatable": true, "checksum": "<16 hex digits>", "kernel_rel_err": 0.0017,
+                "bad_values": 0, "checked_values": 8650752,
+                "reference": "fp32", "failures": [], "cross_gpu": "match"}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `repeatable` | Whether the result was identical before and after the timed loop. |
+| `checksum` | Same as `result_checksum`. |
+| `reference` | `fp32`, `exact` (INT8), or `skipped: <reason>`. |
+| `bad_values`, `checked_values` | How many output values failed the reference check, out of how many were checked. Both are `null` when the reference check was skipped. |
+| `kernel_rel_err` | The error of the whole result relative to its size. For information only; it does not decide pass or fail. |
+| `failures` | The failure notes. Empty when every check passed. |
+| `cross_gpu` | `match` or `mismatch`. Present only in multi-GPU runs where another GPU ran the same test. |
+
 ---
 
 ## YAML Configuration
@@ -540,7 +695,15 @@ benchmarks:
     m: 8192
     n: 8192
     k: 8192
-    TF32_mode: false
+    tf32_mode: false
+
+  - name: batched_gemm
+    precision: float8_e4m3fn
+    scaling: RowWise           # --gemm-scaling; FP8 formats only
+    seed: 1939                 # --gemm-seed; low-precision formats only (default: the CLI value)
+    m: 8192
+    n: 8192
+    k: 8192
     
   - name: convolution
     precision: bfloat16
@@ -574,7 +737,17 @@ CLI arguments override YAML settings:
 ./torch-hammer.py --config config.yaml --verbose-file-only
 ```
 
-See `config-examples/` directory for ready-to-use configurations (`quick-test.yaml`, `stress-test.yaml`, `platform-stress.yaml`, `melt.yaml`).
+See `config-examples/` directory for ready-to-use configurations (`quick-test.yaml`, `stress-test.yaml`, `platform-stress.yaml`, `melt.yaml`, `low-precision-gemm.yaml`).
+
+Torch Hammer checks each `batched_gemm` entry when it loads the file, with the same rules as the command line. If an entry is invalid, the run stops before any benchmark starts, with a message such as `Error: Config benchmark #N (batched_gemm): …` and exit code `1`. An entry is invalid if it has:
+
+- an unknown `precision` or `scaling`;
+- a `scaling` other than `TensorWise` for a format that has a fixed scaling;
+- `tf32_mode: true` with a low-precision format;
+- a `seed` that is not an integer from 0 to 2⁶⁴−1;
+- a matrix size the format can't run (not checked under `--stress-test`, which picks its own sizes).
+
+Each entry sets its own `precision`, `scaling` and `tf32_mode`. If it leaves them out, they are `float32`, `TensorWise` and `false`, whatever the command line says. If it leaves out `m`, `n`, `k`, `batch_count`, `inner_loop` or `seed`, the command-line value is used.
 
 ### Melt in YAML
 
@@ -643,9 +816,13 @@ rocm-smi --showproductname                            # AMD
 ```
 
 This target-based format lets you set per-benchmark, per-dtype expected values
-and minimum efficiency thresholds. If a benchmark/dtype pair isn't found in
-`benchmarks:`, validation falls back to the top-level `fp32_tflops`/`fp64_tflops`
-values automatically.
+and minimum efficiency thresholds. For a low-precision GEMM, name the entry
+either by the full label (`"float8_e4m3fn/RowWise"`), to set a target for one
+scaling mode, or by the format alone (`float8_e4m3fn`, `nvfp4`), to cover every
+scaling mode. Give `int8` targets as `target_gops` instead of `target_gflops`.
+If a benchmark and data type has no entry under `benchmarks:`, validation uses
+the matching top-level peak instead (`fp32_tflops`, `fp8_tflops`, `int8_tops`,
+and so on).
 
 **JSON** alternative:
 ```json
@@ -705,6 +882,9 @@ Keys must match the model string exactly (case-sensitive):
 | `fp64_tflops` | TFLOPS | GEMM, Convolution, FFT, Einsum (float64) |
 | `fp16_tflops` | TFLOPS | GEMM, Convolution, FFT, Einsum (float16/bfloat16) |
 | `tf32_tflops` | TFLOPS | GEMM with `--batched-gemm-TF32-mode` |
+| `fp8_tflops` | TFLOPS | GEMM `float8_e4m3fn`, `float8_e5m2`, `mxfp8` |
+| `fp4_tflops` | TFLOPS | GEMM `mxfp4`, `nvfp4` |
+| `int8_tops` | TOPS | GEMM `int8` |
 | `memory_bandwidth_gbps` | GB/s | Memory Traffic, Heat Equation, Schrödinger |
 | `tdp_watts` | Watts | Informational (not used for validation today) |
 
@@ -724,13 +904,25 @@ The warning thresholds can be adjusted per-run via CLI flags:
 
 | Flag | Default | Purpose |
 |------|---------|---------|
-| `--efficiency-warn-pct` | 70% | Flag results below this % of peak/target |
+| `--efficiency-warn-pct` | 70% | Results below this % of peak/target are `FAIL` in the summary |
 | `--temp-warn-C` | 90°C | Temperature warning threshold |
 | `--temp-critical-C` | 95°C | Temperature critical threshold |
 | `--power-warn-pct` | 98% | Power-limit proximity warning |
 | `--outlier-threshold-pct` | 15% | Multi-GPU outlier detection |
 
 See `baselines/` directory for ready-to-use example files.
+
+### Summary status
+
+Each row of the summary table and the `--summary-csv` file has the status `PASS`, `FAIL` or `SKIPPED`. A benchmark is `FAIL` if:
+
+- its result was wrong (a low-precision GEMM failed a [correctness check](#correctness-checks)),
+- the GPU throttled while it ran, or
+- its efficiency was below `--efficiency-warn-pct`.
+
+The notes column says why. Wrong-result reasons come first. After them comes either `Throttled` or the low efficiency. If the GPU throttled and was also slow, only `Throttled` is shown, because the throttling explains the low efficiency. Throttling is detected whether or not `--verbose` is on.
+
+Only real slowdowns count as throttling. On NVIDIA these are hardware slowdown, software thermal slowdown and hardware power brake. On AMD it is a temperature limit, or on older GPUs any reported limit other than the power cap (see [Telemetry Back-ends](#telemetry-back-ends)). Running at the power cap is normal under full load and is not throttling.
 
 ---
 
@@ -766,13 +958,13 @@ with all log chatter suppressed.
 | `gpu_model` | GPU model string |
 | `serial` | GPU serial number |
 | `benchmark` | Benchmark name (e.g. `Batched GEMM`) |
-| `dtype` | Data type used |
+| `dtype` | Data type used (low-precision GEMM: e.g. `float8_e4m3fn/RowWise`, `nvfp4`) |
 | `iterations` | Number of timed iterations completed |
 | `runtime_s` | Wall-clock time for the timed loop (seconds) |
 | `min` | Minimum performance value |
 | `mean` | Mean performance value |
 | `max` | Maximum performance value |
-| `unit` | Performance unit (`GFLOP/s`, `GB/s`, etc.) |
+| `unit` | Performance unit (`GFLOP/s`, `GOP/s`, `GB/s`, etc.) |
 | `power_avg_w` | Average power draw (watts) |
 | `temp_max_c` | Peak GPU temperature (°C) |
 
@@ -833,6 +1025,7 @@ between watching a run and recording it.
 - **stderr** = warnings / errors only (log level `WARNING`).  
 - Neither `--compact` nor `--csv-output` emits per-iteration lines; only `--verbose` does.  
 - Combine `--compact --verbose` to get extra telemetry **columns** on the summary row (not extra rows).
+- A SKIPPED benchmark has no row; its reason is logged as a warning (on stderr under `--compact`).
 
 ---
 
@@ -861,7 +1054,10 @@ sudo ./torch-hammer.py --syslog --syslog-dmesg --all-gpus
 |-----|------|---------|
 | `RUN_START` | Before first benchmark | `RUN_START run_id=a3f1b2c4 ts=2025-… host=node01 gpus=4` |
 | `BENCH_RESULT` | After each benchmark | `BENCH_RESULT run_id=a3f1b2c4 hostname=node01 gpu=0 benchmark=Batched_GEMM mean=42.5 unit=TFLOPS …` |
-| `RUN_END` | After last benchmark | `RUN_END run_id=a3f1b2c4 ts=2025-… passed=9 failed=0 total_elapsed=123.5s` |
+| `BENCH_SKIP` | After a benchmark that could not run (`LOG_NOTICE`) | `BENCH_SKIP run_id=a3f1b2c4 hostname=node01 gpu=0 … benchmark=Batched_GEMM dtype=mxfp4 status=SKIPPED reason=requires_a_CUDA_or_ROCm_GPU` |
+| `RUN_END` | After last benchmark | `RUN_END run_id=a3f1b2c4 ts=2025-… passed=9 failed=0 skipped=1 total_elapsed=123.5s` |
+
+In `RUN_END`, `failed` counts benchmarks that crashed or gave a wrong low-precision GEMM result, and `skipped` counts benchmarks that could not run (the `BENCH_SKIP` entries). A benchmark that is `FAIL` only because of throttling or low efficiency counts as passed here.
 
 ### Severity Derivation
 
@@ -870,7 +1066,7 @@ configuration required:
 
 | Condition | Severity |
 |-----------|----------|
-| `status=FAIL` | `LOG_ERR` |
+| `status=FAIL` (incl. a low-precision GEMM correctness failure) | `LOG_ERR` |
 | `temp_max_c ≥ --temp-critical-C` | `LOG_CRIT` |
 | `temp_max_c ≥ --temp-warn-C` | `LOG_WARNING` |
 | `throttled=true` | `LOG_WARNING` |
@@ -885,8 +1081,9 @@ run (e.g. `journalctl | grep run_id=a3f1b2c4`).
 
 Each `BENCH_RESULT` entry contains the same fields as
 [Compact Mode](#compact-mode) plus `status`, `efficiency_pct` (when baselines
-are loaded), and `throttled` (when detected).  Spaces in values are replaced
-with underscores.
+are loaded), `throttled` (when detected) and `correctness` (when a low-precision
+GEMM result is wrong: the failure reasons, with `status` set to `FAIL`).  Spaces in
+values are replaced with underscores.
 
 ### dmesg Integration (`--syslog-dmesg`)
 
@@ -929,7 +1126,13 @@ aggregate pass/fail counts using the `torch-hammer-mgpu` syslog tag.
 | CPU only (Linux) | None | CPU model and vendor, utilization, clock, temperature, power, memory; per-socket values on multi-socket nodes |
 | CPU only (macOS/Windows), MPS | None | Vendor, architecture |
 
-\* AMD telemetry uses native `amdsmi` Python API for ROCm 6.1+ with comprehensive metrics including throttle detection, power limit monitoring, and thermal warnings. Per-processor-type field sets automatically adapt for GPU vs CPU/APU.
+\* AMD telemetry uses the native `amdsmi` Python API (ROCm 6.1+). It detects throttling, monitors the power limit, warns about temperature, and adapts its fields to the device type (GPU, or CPU/APU). Torch Hammer uses AMD telemetry whenever PyTorch is a ROCm build, so `rocm-smi` does not need to be on `PATH`.
+
+Newer AMD GPUs report `throttle_status` as `N/A`. Instead, they keep running totals of how long the GPU has been held back by each limit. Torch Hammer reads these totals at every sample. If a temperature total (socket, HBM memory, voltage regulator, or the PROCHOT overheat signal) went up since the previous reading, the sample counts as thermally throttled. Older GPUs report a `throttle_status` bitmask instead. Either way, time at the power cap (PPT, or bit 0 of the bitmask) is normal operation and is not reported as throttling.
+
+Torch Hammer reads the AMD GPU's power cap through `amdsmi_get_power_cap_info`, so the `--power-warn-pct` warning works on AMD GPUs too.
+
+The `amdsmi` Python package must match the installed ROCm version. If the copy in your virtual environment does not, put ROCm's own copy first, for example `export PYTHONPATH=/opt/rocm/share/amd_smi`.
 
 ### CPU telemetry on Linux
 
@@ -1302,7 +1505,8 @@ pytest tests/ --cov=. --cov-report=term-missing
 | `test_compact.py` | Compact mode | CSV output, columns, header control, logging suppression |
 | `test_syslog.py` | Syslog mode | SyslogReporter, DmesgWriter, KV formatting, priority derivation, pass/fail counting, run_id |
 | `test_utilities.py` | Core helpers | Timer, VerbosePrinter, GFLOP calculations |
-| `test_telemetry.py` | Telemetry | Class structure, thread behavior, factory |
+| `test_telemetry.py` | Telemetry | Class structure, thread behavior, factory, AMD throttle counters |
+| `test_low_precision_gemm.py` | Low-precision GEMM | FP8 / MX / NVFP4 / INT8 options, shapes, operands, correctness checks, cross-GPU checksums, ROCm MX K adjustment |
 | `test_smoke.py` | Benchmarks | Run each benchmark on CPU with minimal iterations |
 | `test_report.py` | Fleet report | Parsing, stats, outlier detection, HTML/SVG/interactive output, XSS safety, throttling |
 

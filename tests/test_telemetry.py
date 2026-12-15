@@ -127,6 +127,53 @@ class TestNVMLTelemetryFields:
             assert field in th.NVMLTelemetry.supported
 
 
+class TestRocmTelemetryModel:
+    """Model name must not be 'N/A' when amdsmi reports no product name."""
+
+    def _model(self, th, board, asic, torch_name):
+        amdsmi = MagicMock()
+        amdsmi.amdsmi_get_processor_handles.return_value = [MagicMock()]
+        amdsmi.amdsmi_get_gpu_board_info.return_value = board
+        amdsmi.amdsmi_get_gpu_asic_info.return_value = asic
+        amdsmi.amdsmi_get_processor_type.return_value = {"processor_type": "AMD_GPU"}
+        amdsmi.amdsmi_get_power_cap_info.return_value = {}
+        modules = {"amdsmi": amdsmi, "amdsmi.amdsmi_exception": MagicMock()}
+        with patch.dict("sys.modules", modules), \
+             patch.object(th.torch.cuda, "get_device_name", return_value=torch_name):
+            return th.RocmTelemetry(0)._model
+
+    def test_product_name_preferred(self, th):
+        assert self._model(th, {"product_name": "MI300A"}, {"market_name": "x"}, "y") == "MI300A"
+
+    def test_na_values_fall_back_to_pytorch_name(self, th):
+        board = {"product_name": "N/A", "model_number": ""}
+        assert self._model(th, board, {"market_name": "N/A"}, "Test GPU Name") == "Test GPU Name"
+
+    def test_nothing_known(self, th):
+        assert self._model(th, {}, {"market_name": "N/A"}, "N/A") == "AMD GPU"
+
+
+class TestRocmPowerLimit:
+    """The AMD power cap comes from amdsmi_get_power_cap_info, which reports microwatts."""
+
+    @pytest.mark.parametrize("reply,expected", [
+        ({"power_cap": 750_000_000}, 750.0),     # microwatts
+        ({"power_cap": 750}, 750.0),             # already watts
+        ({"power_cap": "N/A"}, None),
+        ({"power_cap": 0}, None),
+        ({}, None),
+    ])
+    def test_power_cap_in_watts(self, th, reply, expected):
+        amdsmi = MagicMock(spec=["amdsmi_get_power_cap_info"])
+        amdsmi.amdsmi_get_power_cap_info.return_value = reply
+        assert th._amd_power_limit_w(amdsmi, MagicMock(), 0) == expected
+
+    def test_query_failure_is_none(self, th):
+        amdsmi = MagicMock(spec=["amdsmi_get_power_cap_info"])
+        amdsmi.amdsmi_get_power_cap_info.side_effect = RuntimeError("not supported")
+        assert th._amd_power_limit_w(amdsmi, MagicMock(), 0) is None
+
+
 class TestRocmTelemetryFields:
     """Tests for AMD ROCm telemetry field definitions (no actual GPU needed)."""
     
@@ -169,7 +216,6 @@ class TestRocmPowerFallback:
         tel.power_limit_W = None
         tel.throttle_detected = False
         tel.throttle_count = 0
-        tel.power_throttle_count = 0
         tel.thermal_throttle_count = 0
         tel.readings = {
             'temp_gpu_C': [], 'power_W': [], 'gpu_clock': [],
@@ -240,6 +286,49 @@ class TestRocmPowerFallback:
         })
         tel.read()
         assert 94 in tel.readings['power_W']
+
+
+class TestRocmResidencyThrottle:
+    """Newer AMD GPUs report throttle_status 'N/A' and keep *_residency_acc counters instead."""
+
+    def _reads(self, th, steps):
+        tel = TestRocmPowerFallback()._make_rocm_telemetry_stub(th)
+        tel._residency_prev = None
+        out = []
+        for counters in steps:
+            metrics = {'current_gfxclk': 1500, 'current_socket_power': 750, 'temperature_edge': 78,
+                       'throttle_status': 'N/A', **counters}
+            tel.amdsmi.amdsmi_get_gpu_metrics_info.return_value = metrics
+            out.append(tel.read())
+        return tel, out
+
+    def test_power_cap_and_na_status_are_not_throttling(self, th):
+        tel, out = self._reads(th, [{'ppt_residency_acc': 10, 'socket_thm_residency_acc': 5},
+                                    {'ppt_residency_acc': 90, 'socket_thm_residency_acc': 5}])
+        assert [d["throttled"] for d in out] == [0, 0] and not tel.throttle_detected
+
+    def test_rising_thermal_counter_is_thermal_throttling(self, th):
+        tel, out = self._reads(th, [{'socket_thm_residency_acc': 5, 'hbm_thm_residency_acc': 1},
+                                    {'socket_thm_residency_acc': 9, 'hbm_thm_residency_acc': 1}])
+        assert out[0]["throttled"] == 0
+        assert out[1]["throttled"] == 1 and out[1]["thermal_slowdown"] == 1
+        assert tel.thermal_throttle_count == 1
+
+    def test_wrapped_counter_is_ignored(self, th):
+        _, out = self._reads(th, [{'vr_thm_residency_acc': 100}, {'vr_thm_residency_acc': 3}])
+        assert out[1]["throttled"] == 0
+
+    def test_legacy_power_cap_bit_is_not_throttling(self, th):
+        _, out = self._reads(th, [{'throttle_status': 0x1}])
+        assert out[0]["throttled"] == 0
+
+    def test_counter_rise_before_reset_is_not_charged_to_the_next_benchmark(self, th):
+        tel, _ = self._reads(th, [{'socket_thm_residency_acc': 5}])
+        tel.reset_stats()
+        tel.amdsmi.amdsmi_get_gpu_metrics_info.return_value = {
+            'current_gfxclk': 1500, 'current_socket_power': 750, 'temperature_edge': 78,
+            'throttle_status': 'N/A', 'socket_thm_residency_acc': 50}
+        assert tel.read()["throttled"] == 0 and not tel.throttle_detected
 
 
 class TestTelemetryThread:
@@ -396,6 +485,28 @@ class TestMakeTelemetry:
             tel = th.make_telemetry(0, mock_device)
         
         assert isinstance(tel, th.IntelTelemetry)
+
+    @pytest.mark.parametrize("hip,tools", [("6.4.0", set()), (None, {"rocm-smi"})])
+    def test_amd_detected_by_rocm_torch_or_rocm_smi(self, th, hip, tools):
+        """AMD telemetry is selected by a ROCm build of PyTorch (no rocm-smi needed) or by rocm-smi on PATH."""
+        import torch
+        sentinel = MagicMock()
+        with patch('shutil.which', side_effect=lambda name: f"/opt/rocm/bin/{name}" if name in tools else None), \
+             patch.object(th.torch.version, "hip", hip), \
+             patch.object(th, "RocmTelemetry", return_value=sentinel):
+            tel = th.make_telemetry(0, torch.device("cuda"))
+        assert tel is sentinel
+
+    def test_nvidia_host_with_amd_smi_keeps_nvidia_telemetry(self, th):
+        """EPYC + NVIDIA nodes may have amd-smi for CPU monitoring; GPU telemetry must stay NVIDIA."""
+        import torch
+        sentinel = MagicMock()
+        with patch('shutil.which', side_effect=lambda name: f"/usr/bin/{name}" if name in {"nvidia-smi", "amd-smi"} else None), \
+             patch.object(th.torch.version, "hip", None), \
+             patch.dict("sys.modules", {"pynvml": MagicMock()}), \
+             patch.object(th, "NVMLTelemetry", return_value=sentinel):
+            tel = th.make_telemetry(0, torch.device("cuda"))
+        assert tel is sentinel
 
 
 class TestTelemetryStatAccumulation:

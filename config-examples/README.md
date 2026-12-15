@@ -27,6 +27,7 @@ Override config settings via CLI:
 | `stress-test.yaml` | Comprehensive test suite | ~15-30 minutes |
 | `platform-stress.yaml` | Full precision sweep across all benchmarks | ~30-45 minutes per GPU |
 | `melt.yaml` | Melt (TIM settling) on all GPUs, then float64 GEMM characterization. For new or repaired GPU modules. | 60 minutes, plus the characterization |
+| `low-precision-gemm.yaml` | Batched GEMM on all GPUs in every low-precision format: FP8 (TensorWise, RowWise and BlockWise128x128 scaling), MXFP8, MXFP4, NVFP4 and INT8, with correctness checks. Formats the GPU can't run are SKIPPED. | A few minutes |
 
 ## Configuration File Format
 
@@ -51,6 +52,14 @@ benchmarks:
 ```
 
 Both styles work in all config files. Short keys are checked first for backwards compatibility.
+
+A `batched_gemm` entry has two extra keys for the low-precision formats:
+
+- `scaling` (or `gemm_scaling`) works like `--gemm-scaling` and applies to the FP8 formats. If it is left out, it is `TensorWise`.
+- `seed` (or `gemm_seed`) works like `--gemm-seed`. If it is left out, the command-line value is used.
+
+Torch Hammer checks each `batched_gemm` entry (precision, scaling, seed, TF32 mode and matrix size)
+when it loads the file. If an entry is invalid, the run stops with an error that names the entry.
 
 ### Global settings
 ```yaml
