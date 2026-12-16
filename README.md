@@ -87,8 +87,10 @@ Torch Hammer has been validated on **50+ hardware configurations** spanning NVID
 
 | Vendor | Accelerator |
 |--------|-------------|
-| AMD | Instinct MI355X, Instinct MI300A, Instinct MI250X |
+| AMD | Instinct MI455X†, Instinct MI355X, Instinct MI300A, Instinct MI250X |
 | NVIDIA | GB300, B300, B200, GH200, H100, A100 |
+
+† The MI455X units tested so far do not report a model name; Torch Hammer currently shows them as generic "AMD Radeon Graphics".
 
 ### NVIDIA GPUs
 
