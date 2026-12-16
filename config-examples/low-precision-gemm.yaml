@@ -1,0 +1,97 @@
+# Torch Hammer configuration: every low-precision GEMM format
+# Usage: ./torch-hammer.py --config config-examples/low-precision-gemm.yaml
+#
+# Runs batched GEMM on all GPUs in each low-precision format: FP8 (TensorWise,
+# RowWise and BlockWise128x128 scaling), MXFP8, MXFP4, NVFP4 and INT8.
+#
+# Every result is checked. It must not change during the run, it must match a
+# reference (FP32 math for the FP8, MX and NVFP4 formats, the exact answer for
+# INT8), and it must be identical on every GPU of the same model. If any
+# result is wrong, Torch Hammer exits with code 3.
+#
+# A format this GPU or PyTorch build cannot run is reported as SKIPPED, with
+# the reason. That is not an error.
+#
+# Size: each multiply is 8192 x 8192 x 8192, large enough that current GPUs
+# spend their time computing rather than starting kernels. 8192 is a multiple
+# of 128, which every format and scaling mode accepts.
+#
+# The inputs come from a fixed random seed (--gemm-seed, default 1939, or
+# "seed:" on an entry), so a rerun uses the same data. Pass a different
+# --gemm-seed to test with different data.
+
+profile: "Low-Precision GEMM Sweep"
+description: "FP8 / MXFP8 / MXFP4 / NVFP4 / INT8 batched GEMM with correctness checks"
+
+global:
+  all_gpus: true
+  warmup: 5
+
+benchmarks:
+  - name: batched_gemm
+    precision: float8_e4m3fn
+    scaling: TensorWise
+    batch_count: 4
+    m: 8192
+    n: 8192
+    k: 8192
+    inner_loop: 20
+
+  - name: batched_gemm
+    precision: float8_e4m3fn
+    scaling: RowWise
+    batch_count: 4
+    m: 8192
+    n: 8192
+    k: 8192
+    inner_loop: 20
+
+  - name: batched_gemm
+    precision: float8_e5m2         # e5m2 A x e4m3 B
+    scaling: RowWise
+    batch_count: 4
+    m: 8192
+    n: 8192
+    k: 8192
+    inner_loop: 20
+
+  - name: batched_gemm
+    precision: float8_e4m3fn
+    scaling: BlockWise128x128      # A 1x128 blocks, B 128x128 blocks
+    batch_count: 4
+    m: 8192
+    n: 8192
+    k: 8192
+    inner_loop: 20
+
+  - name: batched_gemm
+    precision: mxfp8               # always BlockWise1x32
+    batch_count: 4
+    m: 8192
+    n: 8192
+    k: 8192
+    inner_loop: 20
+
+  - name: batched_gemm
+    precision: mxfp4               # always BlockWise1x32
+    batch_count: 4
+    m: 8192
+    n: 8192
+    k: 8192
+    inner_loop: 20
+
+  - name: batched_gemm
+    precision: nvfp4               # always BlockWise1x16
+    batch_count: 4
+    m: 8192
+    n: 8192
+    k: 8192
+    inner_loop: 20
+
+  - name: batched_gemm
+    precision: int8                # reported in GOP/s
+    batch_count: 4
+    m: 8192
+    n: 8192
+    k: 8192
+    inner_loop: 20

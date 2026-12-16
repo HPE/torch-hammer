@@ -181,7 +181,7 @@ Ensure modules are available and correctly named in your `settings.py`.
 
 `ci_functional_checks.py` is a separate, exhaustive check file designed for
 CI pipelines.  It covers **every benchmark × precision × parameter
-combination** (93 tests total) using deliberately tiny tensor sizes so the
+combination** (103 tests total) using deliberately tiny tensor sizes so the
 full suite finishes in minutes.
 
 Every check in both suites (`ci_functional_checks.py` and
@@ -190,16 +190,21 @@ stderr.  torch-hammer prints `[OK] Benchmark run finished` even when a
 benchmark crashed, so asserting the benchmark name plus `[OK]` alone was
 satisfied by the crash itself.  Graceful skips (`not supported … skipping`)
 remain acceptable where a benchmark cannot run a dtype on a backend (Atomic,
-Sparse, Schrödinger, FFT); a traceback never is.  The GitHub Actions workflow
+Sparse, Schrödinger, FFT); a traceback never is.  `CI_GEMM_LowPrecision` adds
+two rules.  If torch-hammer reports a format as `SKIPPED`, because the GPU or
+the PyTorch build can't run it, ReFrame marks the test as skipped rather than
+failed.  If the format does run, its output must not contain `CORRECTNESS FAIL`.
+The GitHub Actions workflow
 passes `--nocolor` so the ReFrame logs stay greppable.
 
-### Test Breakdown (93 tests)
+### Test Breakdown (103 tests)
 
 | Check class | Parameters | Count |
 |-------------|-----------|-------|
-| **Individual benchmark × precision** | | **68** |
+| **Individual benchmark × precision** | | **78** |
 | `CI_GEMM` | 6 precisions | 6 |
 | `CI_GEMM_TF32` | TF32 mode | 1 |
+| `CI_GEMM_LowPrecision` | `float8_e4m3fn` with 4 scaling modes, `float8_e5m2` with 2, `mxfp8`, `mxfp4`, `nvfp4`, `int8`; 256 × 256 × 256 matrices; skipped where unsupported | 10 |
 | `CI_Conv` | 6 precisions | 6 |
 | `CI_FFT` | 6 precisions | 6 |
 | `CI_Einsum` | 6 precisions | 6 |
@@ -224,16 +229,19 @@ passes `--nocolor` so the ReFrame logs stay greppable.
 | `CI_ConfigYAML` | `--config` | 1 |
 | `CI_StressTest` | `--stress-test` | 1 |
 | `CI_Shuffle` | `--shuffle` | 1 |
-| **Total** | | **93** |
+| **Total** | | **103** |
 
 ### Running locally
 
 ```bash
-# All 93 CI checks
+# All 103 CI checks
 reframe -C reframe/settings.py -c reframe/ci_functional_checks.py -r -t ci
 
 # Only GEMM precision tests
 reframe -C reframe/settings.py -c reframe/ci_functional_checks.py -r -t gemm
+
+# Only the low-precision GEMM formats (FP8 / MX / NVFP4 / INT8)
+reframe -C reframe/settings.py -c reframe/ci_functional_checks.py -r -t low-precision
 
 # Only the precision matrix (all benchmarks together per dtype)
 reframe -C reframe/settings.py -c reframe/ci_functional_checks.py -r -t precision-matrix
@@ -251,8 +259,8 @@ Two workflows cover the full test pyramid:
 
 | Workflow | File | Runner | What it tests |
 |----------|------|--------|---------------|
-| **Functional Tests** | `.github/workflows/gpu-functional.yml` | `ubuntu-latest` (no GPU) | pytest suite (~287 tests) — parsing, smoke, compact, syslog, telemetry, utilities |
-| **GPU Functional Tests (ReFrame)** | `.github/workflows/gpu-reframe.yml` | `[self-hosted, gpu]` | ReFrame CI suite (93 tests) — every benchmark × precision on real GPU hardware |
+| **Functional Tests** | `.github/workflows/gpu-functional.yml` | `ubuntu-latest` (no GPU) | pytest suite (~1,200 tests): parsing, smoke, compact, syslog, telemetry, utilities, low-precision GEMM |
+| **GPU Functional Tests (ReFrame)** | `.github/workflows/gpu-reframe.yml` | `[self-hosted, gpu]` | ReFrame CI suite (103 tests): every benchmark × precision on real GPU hardware |
 
 The ReFrame workflow uses a matrix strategy with one leg per tag:
 

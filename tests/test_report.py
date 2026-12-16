@@ -3854,3 +3854,48 @@ class TestMeltResults:
         assert len(results) == 1
         assert results[0].benchmark == "Melt"
         assert results[0].throttle_samples == 1
+
+
+# ======================================================================
+# Low-precision GEMM labels (float8_e4m3fn/RowWise) and GOP/s
+# ======================================================================
+
+class TestLowPrecisionLabels:
+    LABEL = "float8_e4m3fn/RowWise"
+
+    def _results(self, unit="GFLOP/s", dtype=LABEL, mean_base=2000.0):
+        return _make_results(n_nodes=2, n_gpus=2, mean_base=mean_base,
+                             benchmarks=[("Batched GEMM", dtype, unit), ("Batched GEMM", "float32", "GFLOP/s")])
+
+    def test_gops_scales_to_tops(self):
+        results = self._results(unit="GOP/s", dtype="int8")
+        stats = hr.compute_benchmark_stats(results)
+        hr._auto_scale_units(results, stats, {})
+        assert stats[("Batched GEMM", "int8")].unit == "TOP/s"
+        assert stats[("Batched GEMM", "int8")].gpu_means[0] == pytest.approx(2.0)
+
+    def test_slash_label_groups_separately_and_scales_iteration_data(self):
+        results = self._results()
+        stats = hr.compute_benchmark_stats(results)
+        assert ("Batched GEMM", self.LABEL) in stats and ("Batched GEMM", "float32") in stats
+        iteration = {"node0:0:Batched GEMM:" + self.LABEL: [{"performance": 3000.0}]}
+        hr._auto_scale_units(results, stats, iteration)
+        assert iteration["node0:0:Batched GEMM:" + self.LABEL][0]["performance"] == pytest.approx(3.0)
+
+    def test_compact_csv_round_trip_keeps_slash_label(self, tmp_path):
+        path = tmp_path / "rows.csv"
+        path.write_text(_compact_csv_text([_compact_row(dtype=self.LABEL)]))
+        parsed = hr.load_compact_csv(path)
+        assert [r.dtype for r in parsed] == [self.LABEL]
+
+    def test_static_html_renders_slash_label(self):
+        results = self._results()
+        stats = hr.compute_benchmark_stats(results)
+        html_out = hr.render_html(results, stats, [], "test.csv", 15.0)
+        assert "Batched GEMM (float8_e4m3fn/RowWise)" in html_out
+
+    def test_interactive_html_renders_slash_label(self):
+        results = self._results()
+        stats = hr.compute_benchmark_stats(results)
+        html_out = _render_interactive(results, stats)
+        assert self.LABEL in html_out

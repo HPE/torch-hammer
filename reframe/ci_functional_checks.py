@@ -13,6 +13,9 @@ in minutes rather than hours.  They validate:
 
   • Every benchmark produces a valid performance line (sanity)
   • Every supported dtype (including complex) succeeds without error
+  • Every low-precision GEMM format (FP8 / MX / NVFP4 / INT8) runs with a
+    correct result, or is reported SKIPPED (a ReFrame skip, not a failure)
+    on GPUs / PyTorch builds without it
   • Every precision × benchmark combination works in a multi-benchmark run
   • Output-mode variants (compact CSV, JSON, dry-run, etc.) work end-to-end
   • Multi-flag combinations (repeats, shuffle, stress-test) don't crash
@@ -28,9 +31,10 @@ Usage (CI):
     reframe -C reframe/settings.py -c reframe/ci_functional_checks.py \\
             -r -t ci --performance-report
 
-Test count breakdown (93 tests):
-    ── Individual benchmark × precision (68 tests) ──
+Test count breakdown (103 tests):
+    ── Individual benchmark × precision (78 tests) ──
     GEMM          7  (6 precisions + TF32)
+    GEMM low-p   10  (FP8 × scaling, MX, NVFP4, INT8; skipped where unsupported)
     Conv          6  (6 precisions)
     FFT           6  (6 precisions)
     Einsum        6  (6 precisions)
@@ -56,7 +60,7 @@ Test count breakdown (93 tests):
     StressTest    1
     Shuffle       1
     ──────────────
-    Total        93
+    Total       103
 """
 
 import os
@@ -88,6 +92,14 @@ PRECISION_ALL = [
 ]
 PRECISION_REAL = ['float16', 'bfloat16', 'float32', 'float64']  # atomic
 PRECISION_SPARSE = ['float32', 'float64']  # torch.sparse.mm only supports 32/64-bit
+# (--precision-gemm, --gemm-scaling) for the low-precision GEMM path
+GEMM_LOW_PRECISION = [
+    ('float8_e4m3fn', 'TensorWise'), ('float8_e4m3fn', 'RowWise'),
+    ('float8_e5m2', 'TensorWise'), ('float8_e5m2', 'RowWise'),
+    ('float8_e4m3fn', 'BlockWise1x128'), ('float8_e4m3fn', 'BlockWise128x128'),
+    ('mxfp8', 'TensorWise'), ('mxfp4', 'TensorWise'), ('nvfp4', 'TensorWise'),
+    ('int8', 'TensorWise'),
+]
 
 
 # =====================================================================
@@ -212,6 +224,62 @@ class CI_GEMM_TF32(TorchHammerCIBase):
             r'([\d.]+)\s*/\s*[\d.]+\s+GFLOP/s',
             self.stdout, 1, float,
         )
+
+
+# =====================================================================
+#  GEMM – low-precision formats  (10 tests)
+# =====================================================================
+@rfm.simple_test
+class CI_GEMM_LowPrecision(TorchHammerCIBase):
+    """FP8 (each scaling), MXFP8, MXFP4, NVFP4 and INT8 GEMMs.
+
+    Which formats run depends on the GPU generation and the PyTorch build.
+    torch-hammer reports the others as SKIPPED with a reason; that becomes a
+    ReFrame skip, not a failure.  A run that does happen must finish without a
+    correctness failure (repeatability and reference checks).
+    """
+
+    gemm_format = parameter(GEMM_LOW_PRECISION, fmt=lambda f: f'{f[0]}_{f[1]}')
+    tags = {'ci', 'gpu', 'gemm', 'low-precision'}
+    descr = 'CI · Batched GEMM (low precision)'
+
+    @run_before('run')
+    def set_benchmark_opts(self):
+        precision, scaling = self.gemm_format
+        self.executable_opts += [
+            '--batched-gemm',
+            f'--precision-gemm={precision}',
+            f'--gemm-scaling={scaling}',
+            '--m=256', '--n=256', '--k=256',   # aligned for every format and scaling
+            '--batch-count-gemm=4',
+            f'--inner-loop-batched-gemm={self.inner_loop}',
+        ]
+
+    @run_before('sanity')
+    def skip_unsupported_format(self):
+        stdout = os.path.join(self.stagedir, str(sn.evaluate(self.stdout)))
+        reasons = sn.evaluate(sn.extractall(
+            rf'\[{DEVICE}\s+Batched GEMM\]\s+SKIPPED \([^)]*\):\s*(.*)', stdout, 1))
+        self.skip_if(bool(reasons), f'{self.gemm_format[0]} not available here: {reasons[0] if reasons else ""}')
+
+    @sanity_function
+    def validate_run(self):
+        return sn.all([
+            sn.assert_found(rf'\[{DEVICE}\s+Batched GEMM\]\s+Performance:', self.stdout),
+            sn.assert_not_found(r'CORRECTNESS FAIL', self.stdout),
+            sn.assert_found(r'\[OK\] Benchmark run finished', self.stdout),
+            _no_traceback(self),
+        ])
+
+    @run_before('performance')
+    def set_perf_unit(self):
+        unit = 'GOP/s' if self.gemm_format[0] == 'int8' else 'GFLOP/s'
+        mean = sn.extractsingle(
+            rf'\[{DEVICE}\s+Batched GEMM\]\s+Performance:\s+[\d.]+\s*/\s*'
+            rf'([\d.]+)\s*/\s*[\d.]+\s+{unit}',
+            self.stdout, 1, float,
+        )
+        self.perf_variables = {'perf_mean': sn.make_performance_function(mean, unit)}
 
 
 # =====================================================================

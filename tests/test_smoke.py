@@ -201,7 +201,9 @@ class TestBenchmarkExecution:
             mock_telemetry, mock_telemetry_thread, mock_printer
         )
         
-        assert result is None
+        assert th.is_skipped(result)
+        assert result["params"]["dtype"] == "bfloat16"
+        assert "not supported" in result["reason"]
         mock_logger.warning.assert_called_once()
         warning_message = mock_logger.warning.call_args.args[0]
         assert "not supported" in warning_message
@@ -228,8 +230,8 @@ class TestBenchmarkExecution:
         )
         
         mock_logger.error.assert_not_called()
-        assert result is None or result["unit"] == "GFLOP/s"
-        if result is None:
+        assert th.is_skipped(result) or result["unit"] == "GFLOP/s"
+        if th.is_skipped(result):
             mock_logger.warning.assert_called_once()
             warning_message = mock_logger.warning.call_args.args[0]
             assert "not supported" in warning_message
@@ -380,7 +382,9 @@ class TestBenchmarkExecution:
             mock_telemetry, mock_telemetry_thread, mock_printer
         )
         
-        assert result is None
+        assert th.is_skipped(result)
+        assert result["params"]["dtype"] == "bfloat16"
+        assert "not supported" in result["reason"]
         mock_logger.warning.assert_called_once()
         warning_message = mock_logger.warning.call_args.args[0]
         assert "not supported" in warning_message
@@ -410,8 +414,8 @@ class TestBenchmarkExecution:
         )
         
         mock_logger.error.assert_not_called()
-        assert result is None or result["unit"] == "iter/s"
-        if result is None:
+        assert th.is_skipped(result) or result["unit"] == "iter/s"
+        if th.is_skipped(result):
             mock_logger.warning.assert_called_once()
             warning_message = mock_logger.warning.call_args.args[0]
             assert "not supported" in warning_message
@@ -440,8 +444,8 @@ class TestBenchmarkExecution:
         )
         
         mock_logger.error.assert_not_called()
-        assert result is None or result["unit"] == "iter/s"
-        if result is not None:
+        assert th.is_skipped(result) or result["unit"] == "iter/s"
+        if not th.is_skipped(result):
             info_messages = [str(call.args[0]) for call in mock_logger.info.call_args_list]
             assert any("complex dtype" in message for message in info_messages)
 
@@ -975,3 +979,40 @@ class TestMeltExecution:
         assert result["plateau_cv_pct"] is not None and result["cycle_cv_pct"] is not None
         assert 0 < result["duty_cycle_pct"] < 100
         assert result["duty_cycle_pct"] <= 5 / (5 + 5) * 100 + 15   # 5 ms burst / 5 ms floor, loose bound
+
+
+class TestLowPrecisionSkipEndToEnd:
+    """A low-precision GEMM on a machine without a CUDA/ROCm GPU is SKIPPED in every output channel."""
+
+    def test_run_single_gpu_records_skip(self, th, parser, tmp_path, monkeypatch):
+        from unittest.mock import patch
+        args = parser.parse_args([
+            "--batched-gemm", "--precision-gemm", "mxfp4", "--warmup", "1",
+            "--no-cpu-affinity", "--no-telemetry-thread", "--syslog",
+            "--csv-output", str(tmp_path / "rows.csv"),
+        ])
+        args._hardware_baselines = {}
+        log = logging.getLogger("test_lp_e2e")
+        log.setLevel(logging.CRITICAL)
+        monkeypatch.setattr(th, "setup_cpu_threading", lambda *a, **k: None)
+        # Simulate a machine without a GPU, so the result doesn't depend on where the test runs.
+        monkeypatch.setattr(th.torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(th.torch.backends.mps, "is_available", lambda: False)
+        with patch("syslog.openlog"), patch("syslog.closelog"), patch("syslog.syslog") as mock_syslog:
+            result = th.run_single_gpu(args, 0, log)
+
+        assert result["benchmarks"] == []
+        assert [s["reason"] for s in result["skipped"]] == ["requires a CUDA or ROCm GPU"]
+        assert (result["syslog_passed"], result["syslog_failed"], result["syslog_skipped"]) == (0, 0, 1)
+
+        messages = [c.args[1] for c in mock_syslog.call_args_list]
+        assert any(m.startswith("BENCH_SKIP ") and "dtype=mxfp4" in m for m in messages)
+        assert not any(m.startswith("BENCH_RESULT ") for m in messages)
+        assert any(m.startswith("RUN_END ") and "skipped=1" in m and "failed=0" in m for m in messages)
+
+        csv_files = list(tmp_path.glob("rows_*.csv"))
+        assert len(csv_files) == 1
+        assert len(csv_files[0].read_text().splitlines()) == 1      # header only, no row for the skip
+
+        assert th.run_exit_code([result]) == 0
+        assert th.all_benchmarks_skipped([result])

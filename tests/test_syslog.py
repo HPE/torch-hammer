@@ -718,3 +718,54 @@ class TestBuildSyslogRowMelt:
         row = th._build_syslog_row(perf, self.tel_data, 0)
         assert "settled" not in row and "settle_s" not in row
         assert row["status"] == "PASS"
+
+
+# ──────────────────────────────────────────────────────────────
+# 11. SKIPPED benchmarks and correctness failures
+# ──────────────────────────────────────────────────────────────
+class TestSyslogSkipsAndCorrectness:
+
+    def _skip(self, th):
+        return th.skipped_benchmark("Batched GEMM", "nvfp4", "GFLOP/s", "requires a CUDA or ROCm GPU")
+
+    def test_tally_keys(self, th):
+        perf = {"name": "x", "params": {}}
+        bad = {"name": "x", "params": {"correctness": {"failures": ["Result changed during run"]}}}
+        assert th._syslog_tally_key(perf) == "passed"
+        assert th._syslog_tally_key(None) == "failed"
+        assert th._syslog_tally_key(bad) == "failed"
+        assert th._syslog_tally_key(self._skip(th)) == "skipped"
+
+    def test_skip_row(self, th):
+        row = th._build_syslog_skip_row(self._skip(th), {"hostname": "n1", "model": "M", "serial": "S"}, 2, "abcd1234")
+        assert row == {"run_id": "abcd1234", "hostname": "n1", "gpu": 2, "gpu_model": "M", "serial": "S",
+                       "benchmark": "Batched GEMM", "dtype": "nvfp4", "status": "SKIPPED",
+                       "reason": "requires a CUDA or ROCm GPU"}
+
+    def test_bench_skip_is_notice(self, th):
+        with patch("syslog.openlog"), patch("syslog.closelog"), patch("syslog.syslog") as mock_syslog:
+            reporter = th.SyslogReporter()
+            msg = reporter.bench_skip({"benchmark": "Batched GEMM", "status": "SKIPPED", "reason": "no GPU here"})
+            reporter.close()
+        assert msg.startswith("BENCH_SKIP ") and "reason=no_GPU_here" in msg
+        assert mock_syslog.call_args[0][0] == syslog.LOG_NOTICE
+
+    def test_run_end_reports_skipped(self, th):
+        with patch("syslog.openlog"), patch("syslog.closelog"), patch("syslog.syslog"):
+            reporter = th.SyslogReporter()
+            msg = reporter.run_end(passed=3, failed=1, elapsed=2.0, skipped=2)
+            reporter.close()
+        assert "passed=3 failed=1 skipped=2 " in msg
+
+    def test_correctness_failure_row_is_fail(self, th):
+        perf = {"name": "Batched GEMM", "min": 1.0, "mean": 1.0, "max": 1.0, "unit": "GFLOP/s",
+                "params": {"dtype": "mxfp8", "correctness": {"failures": ["Wrong result vs FP32 reference"]}},
+                "telemetry": {}}
+        row = th._build_syslog_row(perf, {}, gpu_index=0)
+        assert row["status"] == "FAIL"
+        assert row["correctness"] == "Wrong result vs FP32 reference"
+
+    def test_clean_row_has_no_correctness_key(self, th):
+        perf = {"name": "Batched GEMM", "min": 1.0, "mean": 1.0, "max": 1.0, "unit": "GFLOP/s",
+                "params": {"dtype": "float32"}, "telemetry": {}}
+        assert "correctness" not in th._build_syslog_row(perf, {}, gpu_index=0)

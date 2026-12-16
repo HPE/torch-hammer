@@ -463,3 +463,142 @@ class TestPhysicalCoreCount:
         cpu_dir = self._node(tmp_path)
         monkeypatch.setattr(th, "_STARTUP_CPU_AFFINITY", frozenset({3, 11}))
         assert th.get_physical_core_count(cpu_dir) == 1
+
+
+class TestCpuDistributionRespectsAllowedCpus:
+    """Multi-GPU pinning must stay inside the CPUs this process may use (e.g. a Slurm step)."""
+
+    # Two NUMA nodes of 8 cores, each core with a hyperthread sibling 16 CPUs higher
+    NUMA_CPUS = {0: list(range(0, 8)) + list(range(16, 24)), 1: list(range(8, 16)) + list(range(24, 32))}
+
+    def _distribute(self, th, monkeypatch, allowed):
+        monkeypatch.setattr(th, "get_gpu_numa_node", lambda g: 1 if g < 2 else 0)
+        monkeypatch.setattr(th, "get_numa_cpus", lambda n: self.NUMA_CPUS[n])
+        monkeypatch.setattr(th, "_STARTUP_CPU_AFFINITY", frozenset(allowed))
+        return th.distribute_cpus_for_gpus([0, 1, 2, 3])
+
+    def test_whole_node_unchanged(self, th, monkeypatch):
+        dist = self._distribute(th, monkeypatch, range(32))
+        assert dist == {0: [9, 31], 1: [10, 31], 2: [1, 23], 3: [2, 23]}
+
+    def test_restricted_step_uses_only_allowed_cpus(self, th, monkeypatch):
+        """A Slurm step allowed only CPUs {0, 16}; NUMA1 has none of them."""
+        dist = self._distribute(th, monkeypatch, {0, 16})
+        assert all(set(cpus) <= {0, 16} for cpus in dist.values())
+        assert set(dist) == {0, 1, 2, 3}
+
+    def test_partial_allocation_stays_numa_local(self, th, monkeypatch):
+        dist = self._distribute(th, monkeypatch, {0, 1, 2, 3, 8, 9, 10, 11})
+        assert set(dist[0]) <= {8, 9, 10, 11} and set(dist[2]) <= {0, 1, 2, 3}
+
+    @pytest.mark.parametrize("allowed", [range(16), list(range(8)) + list(range(16, 24))])
+    def test_gpus_without_local_cpus_get_separate_cores(self, th, monkeypatch, allowed):
+        """One GPU per NUMA node, the step's CPUs on fewer nodes: every GPU still gets its own core."""
+        monkeypatch.setattr(th, "get_gpu_numa_node", lambda g: g)
+        monkeypatch.setattr(th, "get_numa_cpus", lambda n: list(range(16 * n, 16 * n + 16)))
+        monkeypatch.setattr(th, "_STARTUP_CPU_AFFINITY", frozenset(allowed))
+        dist = th.distribute_cpus_for_gpus([0, 1, 2, 3])
+        assert all(set(cpus) <= set(allowed) for cpus in dist.values())
+        assert len({cpus[0] for cpus in dist.values()}) == 4
+
+
+class TestAmdNumaNode:
+    """On ROCm, each GPU's NUMA node comes from amdsmi, mapped through the visible-device lists."""
+
+    def _numa(self, th, monkeypatch, env, nodes, gpu_index, hip="6.4.0"):
+        amdsmi = MagicMock()
+        handles = [f"h{i}" for i in range(len(nodes))]
+        amdsmi.amdsmi_get_processor_handles.return_value = handles
+        amdsmi.amdsmi_topo_get_numa_node_number.side_effect = lambda h: nodes[handles.index(h)]
+        for name in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setattr(th.torch.version, "hip", hip)
+        th._amdsmi_gpu_numa_node.cache_clear()
+        with patch.dict("sys.modules", {"amdsmi": amdsmi}):
+            result = th._amdsmi_gpu_numa_node(gpu_index)
+        th._amdsmi_gpu_numa_node.cache_clear()
+        return result
+
+    def test_all_gpus_visible(self, th, monkeypatch):
+        assert self._numa(th, monkeypatch, {}, [1, 1, 0, 0], 2) == 0
+
+    def test_index_follows_the_schedulers_visible_devices(self, th, monkeypatch):
+        """PyTorch's GPU 0 is the third GPU amdsmi lists when ROCR_VISIBLE_DEVICES=2,3."""
+        assert self._numa(th, monkeypatch, {"ROCR_VISIBLE_DEVICES": "2,3"}, [1, 1, 0, 3], 1) == 3
+        assert self._numa(th, monkeypatch, {"HIP_VISIBLE_DEVICES": "1", "ROCR_VISIBLE_DEVICES": "0,3"},
+                          [1, 1, 0, 3], 0) == 3
+
+    @pytest.mark.parametrize("env", [{"ROCR_VISIBLE_DEVICES": "GPU-1a2b"}, {"ROCR_VISIBLE_DEVICES": "0"}])
+    def test_ambiguous_or_missing_gpu_falls_back(self, th, monkeypatch, env):
+        assert self._numa(th, monkeypatch, env, [1, 1, 0, 0], 1) is None
+
+    def test_not_used_without_rocm(self, th, monkeypatch):
+        assert self._numa(th, monkeypatch, {}, [1, 1, 0, 0], 0, hip=None) is None
+
+    def test_missing_amdsmi_falls_back_to_rocm_smi(self, th, monkeypatch):
+        """A ROCm machine with rocm-smi but no amdsmi Python package keeps using rocm-smi."""
+        monkeypatch.setattr(th.torch.version, "hip", "6.4.0")
+        th._amdsmi_gpu_numa_node.cache_clear()
+        with patch.dict("sys.modules", {"amdsmi": None}):      # import amdsmi raises ImportError
+            assert th._amdsmi_gpu_numa_node(0) is None
+        th._amdsmi_gpu_numa_node.cache_clear()
+        smi = MagicMock(stdout="GPU[0]\t\t: (Topology) Numa Node: 1\n")
+        monkeypatch.setattr(th.shutil, "which", lambda name: "/opt/rocm/bin/rocm-smi" if name == "rocm-smi" else None)
+        monkeypatch.setattr(th.subprocess, "run", lambda *a, **k: smi)
+        monkeypatch.setattr(th, "_amdsmi_gpu_numa_node", lambda i: None)
+        assert th.get_gpu_numa_node(0) == 1
+
+    def test_get_gpu_numa_node_prefers_amdsmi(self, th, monkeypatch):
+        monkeypatch.setattr(th.shutil, "which", lambda name: None)
+        monkeypatch.setattr(th, "_amdsmi_gpu_numa_node", lambda i: 3)
+        assert th.get_gpu_numa_node(0) == 3
+
+
+class TestLowPrecisionBaselines:
+    """fp8_tflops / fp4_tflops / int8_tops apply to the low-precision GEMM formats."""
+
+    BASELINES = {"TestGPU": {"fp8_tflops": 1000.0, "fp4_tflops": 2000.0, "int8_tops": 500.0,
+                             "fp16_tflops": 400.0}}
+
+    @pytest.mark.parametrize("dtype,measured,expected", [
+        ("float8_e4m3fn/TensorWise", 800_000.0, 1000.0),
+        ("float8_e5m2/RowWise", 800_000.0, 1000.0),
+        ("mxfp8", 800_000.0, 1000.0),
+        ("mxfp4", 1_600_000.0, 2000.0),
+        ("nvfp4", 1_600_000.0, 2000.0),
+    ])
+    def test_float_formats(self, th, dtype, measured, expected):
+        result = th.validate_performance("TestGPU X", "Batched GEMM", dtype, measured, "GFLOP/s",
+                                         baselines=self.BASELINES)
+        assert result["expected"] == expected
+        assert result["efficiency"] == pytest.approx(80.0)
+
+    def test_int8_uses_tops(self, th):
+        result = th.validate_performance("TestGPU X", "Batched GEMM", "int8", 400_000.0, "GOP/s",
+                                         baselines=self.BASELINES)
+        assert result["expected"] == 500.0
+        assert result["efficiency"] == pytest.approx(80.0)
+
+    def test_missing_key_skips_validation(self, th):
+        result = th.validate_performance("TestGPU X", "Batched GEMM", "nvfp4", 1.0, "GFLOP/s",
+                                         baselines={"TestGPU": {"fp32_tflops": 10.0}})
+        assert result["expected"] is None and result["valid"] is True
+
+    def test_target_format_accepts_label_or_format_key(self, th):
+        baselines = {"TestGPU": {"benchmarks": {"batched_gemm": {
+            "float8_e4m3fn": {"target_gflops": 1000.0},
+            "int8": {"target_gops": 2000.0},
+        }}}}
+        fp8 = th.validate_performance("TestGPU", "Batched GEMM", "float8_e4m3fn/RowWise", 500.0, "GFLOP/s",
+                                      baselines=baselines)
+        int8 = th.validate_performance("TestGPU", "Batched GEMM", "int8", 500.0, "GOP/s", baselines=baselines)
+        assert fp8["efficiency"] == pytest.approx(50.0)
+        assert int8["efficiency"] == pytest.approx(25.0)
+
+    def test_example_baseline_file_loads_new_keys(self, th):
+        from pathlib import Path
+        path = Path(__file__).parent.parent / "baselines" / "example.yaml"
+        baselines = th.load_hardware_baselines(str(path))
+        assert any("fp8_tflops" in spec for spec in baselines.values())
