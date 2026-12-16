@@ -3319,11 +3319,43 @@ def device_label(device: torch.device, index: Any = 0) -> str:
 
 # ───────────────────────────────────────────────────────────────────────
 # 4c. NUMA & CPU AFFINITY HELPERS  ─────────────────────────────────────
+@functools.lru_cache(maxsize=None)
+def _amdsmi_gpu_numa_node(gpu_index: int) -> Optional[int]:
+    """NUMA node of a ROCm GPU as amdsmi reports it, or None if it cannot be determined.
+
+    PyTorch numbers only the GPUs it can see, so the index is first mapped through
+    HIP_VISIBLE_DEVICES (or CUDA_VISIBLE_DEVICES) and then ROCR_VISIBLE_DEVICES, which
+    batch schedulers such as Slurm set. Anything ambiguous, such as a GPU UUID in those
+    lists, returns None so the caller falls back to its other methods.
+    """
+    if not getattr(torch.version, "hip", None):
+        return None
+    index = gpu_index
+    for names in (("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"), ("ROCR_VISIBLE_DEVICES",)):
+        value = next((os.environ[n] for n in names if os.environ.get(n, "").strip()), "")
+        if not value:
+            continue
+        entries = [e.strip() for e in value.split(",") if e.strip()]
+        if index >= len(entries) or not entries[index].isdigit():
+            return None
+        index = int(entries[index])
+    try:
+        import amdsmi
+        amdsmi.amdsmi_init()
+        handles = amdsmi.amdsmi_get_processor_handles()
+        if index >= len(handles):
+            return None
+        node = int(amdsmi.amdsmi_topo_get_numa_node_number(handles[index]))
+    except Exception:
+        return None
+    return node if node >= 0 else None
+
+
 def get_gpu_numa_node(gpu_index: int) -> int:
     """Get CPU NUMA node for a GPU (NVIDIA and AMD).
     
     For NVIDIA: Uses nvidia-smi topo to get CPU NUMA affinity.
-    For AMD: Uses rocm-smi --showtoponuma or sysfs fallback.
+    For AMD: Uses amdsmi on ROCm builds of PyTorch, then rocm-smi --showtoponuma, then sysfs.
     """
     # Try NVIDIA first
     if shutil.which("nvidia-smi"):
@@ -3350,6 +3382,11 @@ def get_gpu_numa_node(gpu_index: int) -> int:
         except Exception:
             pass
     
+    # AMD: amdsmi knows each GPU's NUMA node; rocm-smi is no longer shipped with newer ROCm
+    numa_node = _amdsmi_gpu_numa_node(gpu_index)
+    if numa_node is not None:
+        return numa_node
+
     # Try AMD rocm-smi
     if shutil.which("rocm-smi"):
         try:
@@ -7302,8 +7339,8 @@ def run_single_gpu(args, gpu_index: int, log=None):
         cpu_map = parse_cpu_gpu_map(args.cpu_gpu_map)
         if gpu_index in cpu_map:
             cpus = cpu_map[gpu_index]
-            set_cpu_affinity(cpus, quiet=True)
-            log.info(f"CPU affinity: pinned to {format_cpu_list(cpus)} (manual)")
+            if set_cpu_affinity(cpus, quiet=True):
+                log.info(f"CPU affinity: pinned to {format_cpu_list(cpus)} (manual)")
     elif args.cpu_affinity:
         # Use intelligent CPU distribution passed from main()
         if hasattr(args, '_cpu_distribution') and gpu_index in args._cpu_distribution:

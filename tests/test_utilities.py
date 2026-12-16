@@ -502,6 +502,60 @@ class TestCpuDistributionRespectsAllowedCpus:
         assert len({cpus[0] for cpus in dist.values()}) == 4
 
 
+class TestAmdNumaNode:
+    """On ROCm, each GPU's NUMA node comes from amdsmi, mapped through the visible-device lists."""
+
+    def _numa(self, th, monkeypatch, env, nodes, gpu_index, hip="6.4.0"):
+        amdsmi = MagicMock()
+        handles = [f"h{i}" for i in range(len(nodes))]
+        amdsmi.amdsmi_get_processor_handles.return_value = handles
+        amdsmi.amdsmi_topo_get_numa_node_number.side_effect = lambda h: nodes[handles.index(h)]
+        for name in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setattr(th.torch.version, "hip", hip)
+        th._amdsmi_gpu_numa_node.cache_clear()
+        with patch.dict("sys.modules", {"amdsmi": amdsmi}):
+            result = th._amdsmi_gpu_numa_node(gpu_index)
+        th._amdsmi_gpu_numa_node.cache_clear()
+        return result
+
+    def test_all_gpus_visible(self, th, monkeypatch):
+        assert self._numa(th, monkeypatch, {}, [1, 1, 0, 0], 2) == 0
+
+    def test_index_follows_the_schedulers_visible_devices(self, th, monkeypatch):
+        """PyTorch's GPU 0 is the third GPU amdsmi lists when ROCR_VISIBLE_DEVICES=2,3."""
+        assert self._numa(th, monkeypatch, {"ROCR_VISIBLE_DEVICES": "2,3"}, [1, 1, 0, 3], 1) == 3
+        assert self._numa(th, monkeypatch, {"HIP_VISIBLE_DEVICES": "1", "ROCR_VISIBLE_DEVICES": "0,3"},
+                          [1, 1, 0, 3], 0) == 3
+
+    @pytest.mark.parametrize("env", [{"ROCR_VISIBLE_DEVICES": "GPU-1a2b"}, {"ROCR_VISIBLE_DEVICES": "0"}])
+    def test_ambiguous_or_missing_gpu_falls_back(self, th, monkeypatch, env):
+        assert self._numa(th, monkeypatch, env, [1, 1, 0, 0], 1) is None
+
+    def test_not_used_without_rocm(self, th, monkeypatch):
+        assert self._numa(th, monkeypatch, {}, [1, 1, 0, 0], 0, hip=None) is None
+
+    def test_missing_amdsmi_falls_back_to_rocm_smi(self, th, monkeypatch):
+        """A ROCm machine with rocm-smi but no amdsmi Python package keeps using rocm-smi."""
+        monkeypatch.setattr(th.torch.version, "hip", "6.4.0")
+        th._amdsmi_gpu_numa_node.cache_clear()
+        with patch.dict("sys.modules", {"amdsmi": None}):      # import amdsmi raises ImportError
+            assert th._amdsmi_gpu_numa_node(0) is None
+        th._amdsmi_gpu_numa_node.cache_clear()
+        smi = MagicMock(stdout="GPU[0]\t\t: (Topology) Numa Node: 1\n")
+        monkeypatch.setattr(th.shutil, "which", lambda name: "/opt/rocm/bin/rocm-smi" if name == "rocm-smi" else None)
+        monkeypatch.setattr(th.subprocess, "run", lambda *a, **k: smi)
+        monkeypatch.setattr(th, "_amdsmi_gpu_numa_node", lambda i: None)
+        assert th.get_gpu_numa_node(0) == 1
+
+    def test_get_gpu_numa_node_prefers_amdsmi(self, th, monkeypatch):
+        monkeypatch.setattr(th.shutil, "which", lambda name: None)
+        monkeypatch.setattr(th, "_amdsmi_gpu_numa_node", lambda i: 3)
+        assert th.get_gpu_numa_node(0) == 3
+
+
 class TestLowPrecisionBaselines:
     """fp8_tflops / fp4_tflops / int8_tops apply to the low-precision GEMM formats."""
 
