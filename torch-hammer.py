@@ -5921,8 +5921,8 @@ def convolution_test(a, dev, log, tel, tel_thread, prn):
             with Timer(dev) as t:
                 conv(x)
             tel_thread.mark_iteration_end(i)
-            # t.elapsed is in ms, so (1000 * B) / ms = B / second = images/second
-            val = 1000 * B / t.elapsed
+            # t.elapsed is in seconds, so B / seconds = images/second
+            val = B / t.elapsed
             vals.append(val)
             if a.verbose:
                 tel_data = tel_thread.get_iteration_telemetry(i)

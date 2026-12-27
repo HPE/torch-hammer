@@ -160,6 +160,41 @@ class TestBenchmarkExecution:
         assert result is not None
         assert result["min"] > 0
         assert result["mean"] > 0
+
+    def test_convolution_reports_images_per_second(self, th, base_args, cpu_device, mock_telemetry, mock_telemetry_thread, mock_logger, mock_printer, monkeypatch):
+        """img/s must be batch / elapsed seconds, not 1000x that (issue #62)."""
+        base_args.convolution = True
+        base_args.batch_count_convolution = 4
+        base_args.in_channels = 3
+        base_args.out_channels = 4
+        base_args.height = 8
+        base_args.width = 8
+        base_args.kernel_size = 3
+        base_args.precision_convolution = "float32"
+
+        class FakeTimer:
+            elapsed = 0.5  # seconds, as Timer reports on every device
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        monkeypatch.setattr(th, "Timer", FakeTimer)
+        mock_telemetry.reset_stats()
+
+        result = th.convolution_test(
+            base_args, cpu_device, mock_logger,
+            mock_telemetry, mock_telemetry_thread, mock_printer
+        )
+
+        # 4 images in 0.5 s is 8 img/s. The old formula reported 8000.
+        assert result is not None
+        assert result["mean"] == pytest.approx(4 / 0.5)
     
     def test_fft_runs(self, th, base_args, cpu_device, mock_telemetry, mock_telemetry_thread, mock_logger, mock_printer):
         """FFT benchmark should run without errors on CPU."""
